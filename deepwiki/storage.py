@@ -1,7 +1,11 @@
 import json
+import os
 import sqlite3
+import stat
+import zlib
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, Iterator
@@ -25,16 +29,18 @@ CREATE TABLE IF NOT EXISTS state (
     mcp_enabled INTEGER NOT NULL DEFAULT 0 CHECK (mcp_enabled IN (0, 1))
 );
 INSERT OR IGNORE INTO state (id) VALUES (1);
+CREATE TABLE IF NOT EXISTS contents (
+    hash BLOB PRIMARY KEY,
+    data BLOB NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sources (
     id INTEGER PRIMARY KEY,
     snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
     path TEXT NOT NULL,
-    text TEXT NOT NULL,
+    content_hash BLOB NOT NULL REFERENCES contents(hash),
     UNIQUE (snapshot_id, path)
 );
-CREATE VIRTUAL TABLE IF NOT EXISTS source_fts USING fts5 (
-    path, text, content='sources', content_rowid='id', tokenize='trigram'
-);
+CREATE INDEX IF NOT EXISTS sources_by_content ON sources(content_hash);
 CREATE TABLE IF NOT EXISTS wiki_pages (
     snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id),
     page_id TEXT NOT NULL,
@@ -45,23 +51,20 @@ CREATE TABLE IF NOT EXISTS wiki_pages (
     PRIMARY KEY (snapshot_id, page_id)
 );
 CREATE TABLE IF NOT EXISTS imports (
-    snapshot_id TEXT NOT NULL,
-    source TEXT NOT NULL,
-    target TEXT NOT NULL,
-    PRIMARY KEY (snapshot_id, source, target),
-    FOREIGN KEY (snapshot_id, source) REFERENCES sources(snapshot_id, path),
-    FOREIGN KEY (snapshot_id, target) REFERENCES sources(snapshot_id, path)
-);
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    target_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    PRIMARY KEY (source_id, target_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS symbols (
-    snapshot_id TEXT NOT NULL,
-    path TEXT NOT NULL,
+    source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
     name TEXT NOT NULL COLLATE NOCASE,
     line INTEGER NOT NULL CHECK (line >= 1),
-    PRIMARY KEY (snapshot_id, name, path, line),
-    FOREIGN KEY (snapshot_id, path) REFERENCES sources(snapshot_id, path)
-);
+    PRIMARY KEY (name, source_id, line)
+) WITHOUT ROWID;
 """
 
+APPLICATION_ID = 0x4457494B  # DWIK
+SCHEMA_VERSION = 1
 MAX_RESULTS = 24
 MAX_QUERY_LENGTH = 300
 CONTEXT_LINES = 2
@@ -80,17 +83,22 @@ class Store:
     def __init__(self, database: Path) -> None:
         self.database = database
         try:
+            _reserve_database_file(database)
             with self._connection() as connection:
+                if not _is_owned_database(connection):
+                    _initialize_empty_database(connection)
+                if connection.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                    raise StorageError("当前版本无法读取此 DeepWiki 数据库。")
+                connection.execute("CREATE INDEX IF NOT EXISTS imports_by_target ON imports(target_id)")
+                connection.execute("CREATE INDEX IF NOT EXISTS symbols_by_source ON symbols(source_id)")
                 connection.execute("PRAGMA journal_mode = WAL")
-                connection.executescript(SCHEMA)
-        except sqlite3.OperationalError as error:
-            if "fts5" in str(error) or "tokenizer" in str(error):
-                raise StorageError("当前 Python 的 SQLite 需要支持 FTS5 trigram。") from None
+        except (OSError, sqlite3.DatabaseError):
             raise StorageError("无法初始化本地快照数据库。") from None
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.database, timeout=15)
+        uri = self.database.absolute().as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, timeout=15)
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA foreign_keys = ON")
@@ -106,17 +114,25 @@ class Store:
                 _check_cancelled(cancel)
                 connection.execute("BEGIN IMMEDIATE")
                 # Reclaim an unpublished snapshot left by a stopped panel process.
-                connection.execute(
+                retired = connection.execute(
                     "DELETE FROM snapshots WHERE published_at IS NULL AND julianday(captured_at) < julianday('now', '-1 day')",
                 )
+                if retired.rowcount:
+                    _discard_unreferenced_contents(connection)
                 connection.execute(
                     "INSERT INTO snapshots (snapshot_id, captured_at, skipped) VALUES (?, ?, ?)",
                     (snapshot_id, _timestamp(), _json(skipped)),
                 )
-                connection.executemany(
-                    "INSERT INTO sources (snapshot_id, path, text) VALUES (?, ?, ?)",
-                    ((snapshot_id, path, text) for path, text in files.items()),
-                )
+                for path, text in files.items():
+                    _check_cancelled(cancel)
+                    content = text.encode("utf-8")
+                    digest = sha256(content).digest()
+                    if not connection.execute("SELECT 1 FROM contents WHERE hash = ?", (digest,)).fetchone():
+                        connection.execute("INSERT INTO contents VALUES (?, ?)", (digest, zlib.compress(content, level=3)))
+                    connection.execute(
+                        "INSERT INTO sources (snapshot_id, path, content_hash) VALUES (?, ?, ?)",
+                        (snapshot_id, path, digest),
+                    )
                 _check_cancelled(cancel)
         except sqlite3.Error:
             _check_cancelled(cancel)
@@ -124,7 +140,9 @@ class Store:
 
     def discard(self, snapshot_id: str) -> None:
         with self._connection() as connection:
-            connection.execute("DELETE FROM snapshots WHERE snapshot_id = ? AND published_at IS NULL", (snapshot_id,))
+            removed = connection.execute("DELETE FROM snapshots WHERE snapshot_id = ? AND published_at IS NULL", (snapshot_id,))
+            if removed.rowcount:
+                _discard_unreferenced_contents(connection)
 
     def publish(self, snapshot_id: str, wiki: "WikiBuild", cancel: Event) -> None:
         try:
@@ -136,10 +154,7 @@ class Store:
                     "SELECT 1 FROM snapshots WHERE snapshot_id = ? AND published_at IS NULL", (snapshot_id,),
                 ).fetchone() is None:
                     raise StorageError("未找到待发布的源码快照。")
-                connection.execute(
-                    "INSERT INTO source_fts (rowid, path, text) "
-                    "SELECT id, path, text FROM sources WHERE snapshot_id = ?", (snapshot_id,),
-                )
+                source_ids = dict(connection.execute("SELECT path, id FROM sources WHERE snapshot_id = ?", (snapshot_id,)))
                 connection.executemany(
                     "INSERT INTO wiki_pages VALUES (?, ?, ?, ?, ?, ?)",
                     (
@@ -148,13 +163,13 @@ class Store:
                     ),
                 )
                 connection.executemany(
-                    "INSERT OR IGNORE INTO imports VALUES (?, ?, ?)",
-                    ((snapshot_id, source, target) for source, target in wiki.imports),
+                    "INSERT OR IGNORE INTO imports (source_id, target_id) VALUES (?, ?)",
+                    ((source_ids[source], source_ids[target]) for source, target in wiki.imports),
                 )
                 connection.executemany(
-                    "INSERT OR IGNORE INTO symbols VALUES (?, ?, ?, ?)",
+                    "INSERT OR IGNORE INTO symbols (source_id, name, line) VALUES (?, ?, ?)",
                     (
-                        (snapshot_id, path, name, line)
+                        (source_ids[path], name, line)
                         for path, symbols in wiki.symbols.items()
                         for name, line in symbols
                     ),
@@ -165,7 +180,7 @@ class Store:
                     (_timestamp(), _json(wiki.glossary), snapshot_id),
                 )
                 connection.execute("UPDATE state SET current_snapshot = ? WHERE id = 1", (snapshot_id,))
-        except sqlite3.Error:
+        except (sqlite3.Error, KeyError):
             _check_cancelled(cancel)
             raise StorageError("无法将新快照发布到本地数据库。") from None
 
@@ -219,12 +234,13 @@ class Store:
     def read_source(self, snapshot_id: str, path: str) -> dict:
         with self._connection() as connection:
             row = connection.execute(
-                """SELECT so.path, so.text FROM sources so JOIN snapshots s ON so.snapshot_id = s.snapshot_id
+                """SELECT so.path, c.data FROM sources so JOIN snapshots s ON so.snapshot_id = s.snapshot_id
+                   JOIN contents c ON c.hash = so.content_hash
                    WHERE so.snapshot_id = ? AND so.path = ? AND s.published_at IS NOT NULL""", (snapshot_id, path),
             ).fetchone()
         if row is None:
             raise LookupError("所选快照中没有此源码文件。")
-        return {"snapshot_id": snapshot_id, **dict(row)}
+        return {"snapshot_id": snapshot_id, "path": row["path"], "text": _source_text(row["data"])}
 
     def search_code(self, snapshot_id: str, query: str, limit: int = 12) -> list[dict]:
         query = query.strip()
@@ -242,21 +258,26 @@ class Store:
         with self._connection() as connection:
             _require_snapshot(connection, snapshot_id)
             exact_symbols = connection.execute(
-                """SELECT s.path, s.text, sy.line FROM symbols sy JOIN sources s
-                   ON sy.snapshot_id = s.snapshot_id AND sy.path = s.path
-                   WHERE sy.snapshot_id = ? AND sy.name = ? ORDER BY s.path, sy.line LIMIT ?""",
+                """SELECT s.path, c.data, sy.line FROM symbols sy JOIN sources s ON s.id = sy.source_id
+                   JOIN contents c ON c.hash = s.content_hash
+                   WHERE s.snapshot_id = ? AND sy.name = ? ORDER BY s.path, sy.line LIMIT ?""",
                 (snapshot_id, query, limit),
             )
             for row in exact_symbols:
-                lines = row["text"].split("\n")
+                lines = _source_text(row["data"]).split("\n")
                 if row["line"] <= len(lines):
                     results.append(_snippet(snapshot_id, row["path"], lines, row["line"], folded_query))
                     seen.add((row["path"], row["line"]))
-            for candidate in _search_candidates(connection, snapshot_id, query):
+            if len(results) >= limit:
+                return results
+            for candidate in _search_candidates(connection, snapshot_id, folded_query):
                 if len(results) >= limit:
                     break
                 path = candidate["path"]
-                lines = candidate["text"].split("\n")
+                source = _source_text(candidate["data"])
+                if folded_query not in path.casefold() and folded_query not in source.casefold():
+                    continue
+                lines = source.split("\n")
                 for line in _matching_lines(lines, path, folded_query):
                     if (path, line) not in seen:
                         results.append(_snippet(snapshot_id, path, lines, line, folded_query))
@@ -273,6 +294,50 @@ class Store:
             connection.execute("UPDATE state SET mcp_enabled = ? WHERE id = 1", (int(enabled),))
 
 
+def _reserve_database_file(database: Path) -> None:
+    try:
+        fd = os.open(database, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        if not stat.S_ISREG(database.lstat().st_mode):
+            raise StorageError("项目数据库必须是普通文件。") from None
+    else:
+        os.close(fd)
+
+
+def _is_owned_database(connection: sqlite3.Connection) -> bool:
+    application_id, has_objects = connection.execute(
+        "SELECT application_id, EXISTS (SELECT 1 FROM sqlite_schema) FROM pragma_application_id",
+    ).fetchone()
+    if application_id == APPLICATION_ID:
+        return True
+    if application_id or has_objects:
+        raise StorageError("项目数据库文件已被其他应用使用，请先保留并移开现有文件。")
+    return False
+
+
+def _initialize_empty_database(connection: sqlite3.Connection) -> None:
+    connection.execute("BEGIN IMMEDIATE")
+    if not _is_owned_database(connection):
+        for statement in SCHEMA.strip().rstrip(";").split(";"):
+            connection.execute(statement)
+        connection.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+        connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    connection.commit()
+
+
+def _discard_unreferenced_contents(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        "DELETE FROM contents WHERE NOT EXISTS (SELECT 1 FROM sources WHERE content_hash = contents.hash)",
+    )
+
+
+def _source_text(data: bytes) -> str:
+    try:
+        return zlib.decompress(data).decode("utf-8")
+    except (TypeError, UnicodeDecodeError, zlib.error):
+        raise StorageError("本地快照的源文件内容已损坏。") from None
+
+
 def _require_snapshot(connection: sqlite3.Connection, snapshot_id: str) -> None:
     if connection.execute(
         "SELECT 1 FROM snapshots WHERE snapshot_id = ? AND published_at IS NOT NULL", (snapshot_id,),
@@ -280,17 +345,14 @@ def _require_snapshot(connection: sqlite3.Connection, snapshot_id: str) -> None:
         raise LookupError("快照不存在。")
 
 
-def _search_candidates(connection: sqlite3.Connection, snapshot_id: str, query: str) -> sqlite3.Cursor:
-    if len(query) < 3:
-        # The trigram index has no entries for one- and two-character queries.
-        return connection.execute("SELECT path, text FROM sources WHERE snapshot_id = ? ORDER BY path", (snapshot_id,))
-    literal = '"' + query.replace('"', '""') + '"'
-    return connection.execute(
-        """SELECT s.path, s.text FROM source_fts JOIN sources s ON source_fts.rowid = s.id
-           WHERE s.snapshot_id = ? AND source_fts MATCH ?
-           ORDER BY (s.path = ? COLLATE NOCASE) DESC, rank, s.path""",
-        (snapshot_id, literal, query),
-    )
+def _search_candidates(connection: sqlite3.Connection, snapshot_id: str, folded_query: str) -> Iterator[sqlite3.Row]:
+    connection.create_function("casefold", 1, str.casefold, deterministic=True)
+    for exact_path in (True, False):
+        yield from connection.execute(
+            """SELECT s.path, c.data FROM sources s JOIN contents c ON c.hash = s.content_hash
+               WHERE s.snapshot_id = ? AND (casefold(s.path) = ?) = ? ORDER BY s.path""",
+            (snapshot_id, folded_query, exact_path),
+        )
 
 
 def _matching_lines(lines: list[str], path: str, folded_query: str) -> Iterator[int]:

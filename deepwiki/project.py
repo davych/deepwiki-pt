@@ -12,6 +12,7 @@ from tempfile import NamedTemporaryFile
 
 
 CONFIG_NAME = ".deepwiki.toml"
+DATABASE_NAME = "deepwiki.sqlite3"
 PORT_START = 42000
 PORT_COUNT = 12000
 DEFAULT_INCLUDE = (
@@ -47,6 +48,7 @@ class ProjectConfig:
     entry_files: tuple[str, ...]
     modules: dict[str, tuple[str, ...]]
     flows: dict[str, tuple[str, ...]]
+    respect_gitignore: bool = True
 
 
 @dataclass(frozen=True)
@@ -87,7 +89,11 @@ class Project:
 
     @property
     def database(self) -> Path:
-        return self.data_dir / "deepwiki.sqlite3"
+        return self.root / DATABASE_NAME
+
+    @property
+    def legacy_database(self) -> Path:
+        return self.data_dir / DATABASE_NAME
 
     @property
     def run_root(self) -> Path:
@@ -112,6 +118,9 @@ class Project:
         max_file_bytes = scan.get("max_file_bytes", DEFAULT_MAX_FILE_BYTES)
         if type(max_file_bytes) is not int or max_file_bytes < 1:
             raise ProjectError("scan.max_file_bytes 必须是正整数。")
+        respect_gitignore = scan.get("respect_gitignore", True)
+        if not isinstance(respect_gitignore, bool):
+            raise ProjectError("scan.respect_gitignore 必须是布尔值。")
         return ProjectConfig(
             include=_strings(scan.get("include", list(DEFAULT_INCLUDE)), "scan.include"),
             exclude=_strings(scan.get("exclude", list(DEFAULT_EXCLUDE)), "scan.exclude"),
@@ -119,6 +128,7 @@ class Project:
             entry_files=_paths(wiki.get("entry_files", []), "wiki.entry_files"),
             modules=_topics(wiki.get("modules", {}), "wiki.modules"),
             flows=_topics(wiki.get("flows", {}), "wiki.flows"),
+            respect_gitignore=respect_gitignore,
         )
 
 
@@ -247,6 +257,7 @@ def _create_config(path: Path) -> None:
         f"include = {json.dumps(DEFAULT_INCLUDE)}",
         f"exclude = {json.dumps(DEFAULT_EXCLUDE)}",
         f"max_file_bytes = {DEFAULT_MAX_FILE_BYTES}",
+        "respect_gitignore = true",
         "",
         "[wiki]",
         "entry_files = []",

@@ -1,4 +1,5 @@
 import json
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -37,7 +38,9 @@ def test_init_preserves_config_and_isolates_projects(project: Project) -> None:
     other_root.mkdir()
     other = Project.open(other_root, initialize=True, data_root=project.data_root)
     assert other.port != project.port
-    assert other.database != project.database
+    assert project.database == project.root / "deepwiki.sqlite3"
+    assert other.database == other.root / "deepwiki.sqlite3"
+    assert project.legacy_database == project.data_dir / "deepwiki.sqlite3"
 
     local_model = LLMSettings("ollama", "local:latest")
     settings = MachineSettings("/opt/local/bin/codex", local_model, local_model)
@@ -47,6 +50,43 @@ def test_init_preserves_config_and_isolates_projects(project: Project) -> None:
     store.set_mcp_enabled(True)
     assert Store(again.database).mcp_enabled()
     assert not Store(other.database).mcp_enabled()
+
+
+def test_capture_respects_git_ignore_but_keeps_tracked_and_new_sources(project: Project) -> None:
+    try:
+        subprocess.run(["git", "init", "-q", str(project.root)], check=True)
+    except FileNotFoundError:
+        pytest.skip("Git is unavailable")
+    (project.root / ".gitignore").write_text("scratch/\n*.generated.ts\n")
+    (project.root / "scratch").mkdir()
+    (project.root / "scratch" / "transcript.json").write_text("{}")
+    (project.root / "tracked.generated.ts").write_text("export const tracked = true;")
+    (project.root / "new.ts").write_text("export const untracked = true;")
+    subprocess.run(["git", "add", "-f", "tracked.generated.ts"], cwd=project.root, check=True)
+
+    config = project.load_config()
+    captured = capture_project(project.root, config, Event())
+    assert set(captured.files) == {"tracked.generated.ts", "new.ts"}
+    assert any(skip["path"] == "scratch" and "Git" in skip["detail"] for skip in captured.skipped)
+
+    unfiltered = capture_project(project.root, replace(config, respect_gitignore=False), Event())
+    assert "scratch/transcript.json" in unfiltered.files
+
+
+def test_capture_excludes_generated_databases_even_with_broad_includes(project: Project) -> None:
+    artifacts = {
+        "deepwiki.sqlite3", "deepwiki.sqlite3-wal", "deepwiki.sqlite3-shm", "deepwiki.sqlite3-journal",
+        ".deepwiki-db-candidate", ".deepwiki-db-candidate-journal",
+    }
+    for artifact in artifacts:
+        (project.root / artifact).write_text("generated")
+    (project.root / "main.ts").write_text("source")
+
+    config = replace(project.load_config(), include=("*",), exclude=(), respect_gitignore=False)
+    captured = capture_project(project.root, config, Event())
+
+    assert captured.files == {"main.ts": "source"}
+    assert {item["path"] for item in captured.skipped if item["reason"] == "rule"} >= artifacts
 
 
 def test_capture_filters_private_files_reports_skips_and_preserves_text(
@@ -197,6 +237,7 @@ class ScriptedProvider:
             }
         return {
             "page_id": task["page"]["page_id"],
+            "summary": "Cancelling an order publishes its cancellation event.",
             "sections": [{
                 "heading": "Cancellation",
                 "body": "The cancellation module publishes an order event.",

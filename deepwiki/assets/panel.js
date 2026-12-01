@@ -312,6 +312,8 @@ function renderSync() {
     facts.append(node("dt", label), detail);
   }
   fact("项目目录", project.path, true);
+  if (project.config_path) fact("项目配置", project.config_path, true);
+  if (project.database_path) fact("SQLite 数据库", project.database_path, true);
   fact("当前快照", publication?.snapshot_id || "尚未发布", Boolean(publication));
   fact("发布时间", publication ? dateLabel(publication.published_at) : "—");
   if (publication) fact("已收录", publication.file_count + " 个文件 · " + publication.page_count + " 篇 Wiki");

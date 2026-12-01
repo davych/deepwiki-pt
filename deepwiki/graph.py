@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import posixpath
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import islice
@@ -11,15 +11,9 @@ from pathlib import PurePosixPath
 from tree_sitter import Language, Node, Parser
 from tree_sitter_typescript import language_tsx, language_typescript
 
-TYPESCRIPT_EXTENSIONS = (".ts", ".tsx", ".mts", ".cts")
-JAVASCRIPT_EXTENSIONS = (".js", ".jsx", ".mjs", ".cjs")
-SOURCE_EXTENSIONS = TYPESCRIPT_EXTENSIONS + JAVASCRIPT_EXTENSIONS
-EXTENSION_SUBSTITUTIONS = {
-    ".js": (".ts", ".tsx"),
-    ".jsx": (".tsx",),
-    ".mjs": (".mts",),
-    ".cjs": (".cts",),
-}
+from .workspaces import SOURCE_EXTENSIONS, Workspace, find_workspaces, resolve_source_path
+
+
 DECLARATIONS = {
     "abstract_class_declaration",
     "class_declaration",
@@ -83,17 +77,21 @@ def _static_import(node: Node) -> str | None:
     return _string_literal(source)
 
 
-def _resolve_import(path: str, specifier: str, files: dict[str, str]) -> str | None:
-    if not specifier.startswith(("./", "../")) and specifier not in {".", ".."}:
+def _resolve_import(
+    path: str, specifier: str, files: dict[str, str], workspaces: dict[str, Workspace],
+) -> str | None:
+    if specifier.startswith(("./", "../")) or specifier in {".", ".."}:
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(path), specifier))
+        return resolve_source_path(target, files)
+
+    name, separator, subpath = specifier.partition("/")
+    if specifier.startswith("@"):
+        package, separator, subpath = subpath.partition("/")
+        name += "/" + package
+    workspace = workspaces.get(name)
+    if workspace is None or (separator and not subpath):
         return None
-    target = posixpath.normpath(posixpath.join(posixpath.dirname(path), specifier))
-    stem, extension = posixpath.splitext(target)
-    candidates = [stem + value for value in EXTENSION_SUBSTITUTIONS.get(extension, ())]
-    candidates.append(target)
-    if extension not in SOURCE_EXTENSIONS:
-        candidates.extend(target + value for value in (*SOURCE_EXTENSIONS, ".json"))
-    candidates.extend(posixpath.normpath(f"{target}/index{value}") for value in SOURCE_EXTENSIONS)
-    return next((candidate for candidate in candidates if candidate in files), None)
+    return workspace.resolve_import(f"./{subpath}" if separator else ".", files)
 
 
 def _event_name(argument: Node) -> str | None:
@@ -115,6 +113,12 @@ def analyze_sources(files: dict[str, str], check_cancel: Callable[[], None]) -> 
     symbols: dict[str, list[tuple[str, int]]] = {}
     anchors: dict[str, list[int]] = {}
     events: dict[str, list[EventUse]] = defaultdict(list)
+    packages = find_workspaces(files).values()
+    names = Counter(workspace.name for workspace in packages)
+    workspaces = {workspace.name: workspace for workspace in packages if names[workspace.name] == 1}
+
+    def resolve_import(path: str, specifier: str) -> str | None:
+        return _resolve_import(path, specifier, files, workspaces)
 
     for path, source in sorted(files.items()):
         check_cancel()
@@ -123,7 +127,7 @@ def analyze_sources(files: dict[str, str], check_cancel: Callable[[], None]) -> 
             continue
         parser = tsx if extension in (".tsx", ".jsx", ".js") else typescript
         root = parser.parse(source.encode("utf-8")).root_node
-        entries, declarations, event_lines = _analyze_file(root, path, files, imports, events, check_cancel)
+        entries, declarations, event_lines = _analyze_file(root, path, resolve_import, imports, events, check_cancel)
         if entries:
             symbols[path] = sorted(entries, key=lambda entry: (entry[1], entry[0]))
         anchors[path] = list(dict.fromkeys(event_lines + declarations))
@@ -134,7 +138,7 @@ def analyze_sources(files: dict[str, str], check_cancel: Callable[[], None]) -> 
 def _analyze_file(
     root: Node,
     path: str,
-    files: dict[str, str],
+    resolve_import: Callable[[str, str], str | None],
     imports: set[tuple[str, str]],
     events: dict[str, list[EventUse]],
     check_cancel: Callable[[], None],
@@ -163,7 +167,7 @@ def _analyze_file(
                 specifier = _read_call(node, path, events, event_lines, symbols)
 
             if specifier:
-                target = _resolve_import(path, specifier, files)
+                target = resolve_import(path, specifier)
                 if target and target != path:
                     imports.add((path, target))
 

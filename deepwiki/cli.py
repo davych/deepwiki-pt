@@ -21,6 +21,7 @@ from .project import Project
 
 
 PANEL_TIMEOUT = 8
+MIGRATION_TIMEOUT = 120
 POLL_INTERVAL = 0.1
 
 
@@ -50,7 +51,8 @@ def _running_panel(project: Project) -> dict | None:
 
 
 def _wait_for_panel(project: Project, child: subprocess.Popen | None = None) -> bool:
-    until = time.monotonic() + PANEL_TIMEOUT
+    is_migrating = not project.database.exists() and project.legacy_database.is_file()
+    until = time.monotonic() + (MIGRATION_TIMEOUT if is_migrating else PANEL_TIMEOUT)
     while time.monotonic() < until:
         child_exited = child is not None and child.poll() is not None
         state = _running_panel(project)

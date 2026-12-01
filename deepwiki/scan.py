@@ -1,12 +1,13 @@
 import errno
 import os
 import stat
+import subprocess
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path
 from threading import Event
 
-from .project import ProjectConfig
+from .project import DATABASE_NAME, ProjectConfig
 
 
 PRIVATE_PATTERNS = (
@@ -14,6 +15,7 @@ PRIVATE_PATTERNS = (
     ".codex", ".env", ".env.*", "*.env", ".envrc", ".netrc", "_netrc", ".npmrc", ".pypirc",
     ".git-credentials", ".htpasswd", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*",
     "secrets.*", "credentials.*", "service-account*.json",
+    DATABASE_NAME, f"{DATABASE_NAME}-wal", f"{DATABASE_NAME}-shm", f"{DATABASE_NAME}-journal", ".deepwiki-db-*",
 )
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -46,6 +48,33 @@ class _Traversal:
         self.skipped.append({"path": path, "reason": reason, "detail": detail})
 
 
+@dataclass(frozen=True)
+class _GitPaths:
+    files: set[str]
+    directories: set[str]
+
+
+def _git_paths(root: Path) -> _GitPaths | None:
+    try:
+        result = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
+            cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+
+    files = {os.fsdecode(raw).rstrip("/") for raw in result.stdout.split(b"\0") if raw}
+    directories = set()
+    for path in files:
+        parent = path.rpartition("/")[0]
+        while parent and parent not in directories:
+            directories.add(parent)
+            parent = parent.rpartition("/")[0]
+    return _GitPaths(files, directories)
+
+
 def capture_project(root: Path, config: ProjectConfig, cancel: Event) -> Capture:
     for _ in range(2):
         try:
@@ -60,20 +89,23 @@ def capture_project(root: Path, config: ProjectConfig, cancel: Event) -> Capture
 
 def _traverse(root: Path, config: ProjectConfig, cancel: Event, *, capture: bool) -> _Traversal:
     traversal = _Traversal()
+    _check_cancelled(cancel)
+    git_paths = _git_paths(root) if config.respect_gitignore else None
     try:
         root_fd = os.open(root, DIRECTORY_FLAGS)
     except OSError:
         raise ScanError("无法读取项目目录。") from None
     try:
         traversal.manifest[""] = _identity(os.fstat(root_fd))
-        _walk(root_fd, "", config, cancel, traversal, capture=capture)
+        _walk(root_fd, "", config, cancel, traversal, git_paths, capture=capture)
     finally:
         os.close(root_fd)
     return traversal
 
 
 def _walk(
-    directory_fd: int, parent: str, config: ProjectConfig, cancel: Event, traversal: _Traversal, *, capture: bool,
+    directory_fd: int, parent: str, config: ProjectConfig, cancel: Event, traversal: _Traversal,
+    git_paths: _GitPaths | None, *, capture: bool,
 ) -> None:
     _check_cancelled(cancel)
     try:
@@ -98,6 +130,9 @@ def _walk(
         if _display_path(path) != path:
             traversal.skip(_display_path(path), "read_error", "文件名不是有效的 UTF-8")
             continue
+        if git_paths is not None and path not in git_paths.files and path not in git_paths.directories:
+            traversal.skip(path, "rule", "Git 忽略规则已排除")
+            continue
         try:
             metadata = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
         except OSError as error:
@@ -106,7 +141,9 @@ def _walk(
             continue
 
         if stat.S_ISDIR(metadata.st_mode):
-            _walk_child(directory_fd, name, path, metadata, config, cancel, traversal, capture=capture)
+            # Git can list an entire nested checkout as one entry instead of enumerating its files.
+            child_git_paths = None if git_paths is not None and path in git_paths.files else git_paths
+            _walk_child(directory_fd, name, path, metadata, config, cancel, traversal, child_git_paths, capture=capture)
         elif not stat.S_ISREG(metadata.st_mode):
             traversal.skip(path, "rule", "仅收录普通文件")
         elif not _matches_rule(path, config.include):
@@ -122,7 +159,7 @@ def _walk(
 
 def _walk_child(
     directory_fd: int, name: str, path: str, metadata: os.stat_result, config: ProjectConfig, cancel: Event,
-    traversal: _Traversal, *, capture: bool,
+    traversal: _Traversal, git_paths: _GitPaths | None, *, capture: bool,
 ) -> None:
     try:
         child_fd = os.open(name, DIRECTORY_FLAGS, dir_fd=directory_fd)
@@ -137,7 +174,7 @@ def _walk_child(
         if identity != _identity(os.fstat(child_fd)):
             raise _SnapshotChanged
         traversal.manifest[path] = identity
-        _walk(child_fd, path, config, cancel, traversal, capture=capture)
+        _walk(child_fd, path, config, cancel, traversal, git_paths, capture=capture)
     finally:
         os.close(child_fd)
 

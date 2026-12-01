@@ -83,6 +83,7 @@ class FakeProvider:
             evidence_ids = ["E999"]
         return {
             "page_id": page["page_id"],
+            "summary": "Cancellation emits an event consumed by inventory.",
             "sections": [
                 {
                     "heading": "Implementation",
@@ -146,6 +147,7 @@ def test_build_uses_cross_module_flow_evidence_from_the_frozen_files() -> None:
     }
     assert evidence[0]["start_line"] <= 36 <= evidence[0]["end_line"]
     assert result.pages[0]["related_page_ids"] == ["stock"]
+    assert result.pages[0]["summary"] == "Cancellation emits an event consumed by inventory."
     assert result.glossary[0]["evidence"][0] == evidence[0]
     assert ("OrderCancelled", 36) in result.symbols["src/orders/cancel.ts"]
     assert progress[-1] == ("writing", 2, 2)
@@ -171,6 +173,47 @@ def test_build_retains_only_glossary_terms_grounded_in_the_cited_source() -> Non
     result = build_wiki(SOURCES, Config(), provider, lambda *_: None, Event())
     assert result.glossary == []
     assert all(call["glossary"] == [] for call in provider.requests[1:])
+
+
+def test_writer_follows_application_code_and_prefers_typescript_source() -> None:
+    main = "packages/portal/src/main.tsx"
+    routes = "packages/portal/src/routes.ts"
+    feature = "packages/portal/src/pages/talk/Completion.tsx"
+    compiled_feature = "packages/portal/src/pages/talk/Completion.js"
+    sources = {
+        "package.json": '{"workspaces":["packages/*"]}',
+        "packages/portal/package.json": '{"name":"@app/portal","scripts":{"dev":"vite"}}',
+        main: "import './routes';\n",
+        routes: "export { Completion } from './pages/talk/Completion';\n",
+        feature: "\n" * 84 + "export function Completion() { return '谈话记录提交成功'; }\n",
+        compiled_feature: "function Completion(){ return 'compiled'; }\n",
+        "packages/shared/package.json": '{"name":"@app/shared","main":"./src/index.ts"}',
+        "packages/shared/src/index.ts": "export function request() {}\n",
+        ".yarn/sdks/tsc.js": "module.exports = function TypeScriptSdk() {}\n",
+        "tools/Completion.js": "function unrelated() {}\n",
+    }
+
+    class Provider(FakeProvider):
+        def plan(self, request: dict) -> dict:
+            return {
+                "pages": [{
+                    "page_id": "talk-completion", "title": "谈话记录", "summary": "计划摘要",
+                    "question": "谈话记录提交成功后会看到什么？", "source_paths": [main],
+                    "related_page_ids": [],
+                }],
+                "glossary": [],
+            }
+
+    provider = Provider()
+    build_wiki(sources, Config(entry_files=(), modules={}, flows={}), provider, lambda *_: None, Event())
+    planning, writing = provider.requests
+    assert {module["package"]: module["kind"] for module in planning["modules"]} == {
+        "@app/portal": "application", "@app/shared": "library",
+    }
+    assert {routes, feature, "packages/shared/src/index.ts"} <= {snippet["path"] for snippet in planning["evidence"]}
+    assert compiled_feature not in {snippet["path"] for snippet in planning["evidence"] + writing["evidence"]}
+    assert any(snippet["path"] == routes for snippet in writing["evidence"])
+    assert any(snippet["path"] == feature and "谈话记录提交成功" in snippet["text"] for snippet in writing["evidence"])
 
 
 def test_build_for_empty_snapshot_and_cancelled_task_skips_generation() -> None:

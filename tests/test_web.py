@@ -45,6 +45,7 @@ class TestModel:
         ]
         return {
             "page_id": "cancel-order",
+            "summary": "取消订单触发库存预占释放。",
             "sections": [{
                 "heading": "事件触发",
                 "body": "取消时发布 `OrderCancelled`。库存监听到事件后释放预占。",
@@ -119,7 +120,10 @@ def test_sync_markdown_search_and_mcp_share_a_published_snapshot(tmp_path):
     app = create_app(project, provider_factory=lambda *_, **__: model)
     with TestClient(app, base_url=project.url) as client:
         assert "DeepWiki" in client.get("/").text
-        assert client.get("/api/state").json()["publication"] is None
+        initial_state = client.get("/api/state").json()
+        assert initial_state["publication"] is None
+        assert initial_state["project"]["config_path"] == str(project.root / ".deepwiki.toml")
+        assert initial_state["project"]["database_path"] == str(project.database)
         assert client.get("/mcp").status_code == 404
         first = _published(client)
         first_id = first["publication"]["snapshot_id"]

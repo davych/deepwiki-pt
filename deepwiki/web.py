@@ -22,7 +22,8 @@ from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
 from .build import BUILD_ID
-from .project import LLM_PROVIDERS, LLMSettings, MachineSettings, Project
+from .migration import open_project_store
+from .project import CONFIG_NAME, LLM_PROVIDERS, LLMSettings, MachineSettings, Project
 from .provider import CodexProvider, ProviderError
 from .storage import Store
 from .sync import Sync
@@ -157,7 +158,7 @@ def create_app(
     project: Project, provider_factory=None, *,
     shutdown_token: str | None = None, on_shutdown: Callable[[], Awaitable[None] | None] | None = None,
 ) -> Starlette:
-    store = Store(project.database)
+    store = open_project_store(project)
     sync = Sync(project, store, provider_factory=provider_factory)
     mcp = _make_mcp(project, store)
     mcp_app = mcp.streamable_http_app()
@@ -206,7 +207,12 @@ def create_app(
         publication = store.published()
         snapshot_id = publication["snapshot_id"] if publication else None
         return JSONResponse({
-            "project": {"name": project.root.name, "path": str(project.root)},
+            "project": {
+                "name": project.root.name,
+                "path": str(project.root),
+                "config_path": str(project.root / CONFIG_NAME),
+                "database_path": str(project.database),
+            },
             "publication": publication,
             "pages": store.list_pages(snapshot_id)["pages"] if snapshot_id else [],
             "sync": sync.status(),
