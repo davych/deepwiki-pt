@@ -1,0 +1,120 @@
+import logging
+import sqlite3
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
+from threading import Event, Lock, Thread
+from typing import Callable
+from uuid import uuid4
+
+from .project import MachineSettings, Project, ProjectError
+from .provider import CodexProvider, ProviderError
+from .scan import ScanError, capture_project
+from .storage import StorageError, Store
+from .wiki import WikiError, WikiProvider, build_wiki
+
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class SyncStatus:
+    state: str = "idle"
+    stage: str | None = None
+    completed: int = 0
+    total: int = 0
+    error: str | None = None
+    error_category: str | None = None
+    snapshot_id: str | None = None
+    file_count: int | None = None
+    skipped: list[dict[str, str]] = field(default_factory=list)
+
+
+class Sync:
+    def __init__(
+        self, project: Project, store: Store, provider_factory: Callable[[str | None, str, Path], WikiProvider] | None = None,
+    ) -> None:
+        self.project = project
+        self.store = store
+        self._provider_factory = provider_factory or CodexProvider
+        self._lock = Lock()
+        self._status = SyncStatus()
+        self._thread: Thread | None = None
+        self._cancellation = Event()
+
+    def start(self) -> dict:
+        with self._lock:
+            if self._status.state == "running":
+                raise RuntimeError("此项目正在同步。")
+            snapshot_id = uuid4().hex
+            self._status = SyncStatus(state="running", stage="scan", snapshot_id=snapshot_id)
+            self._cancellation = Event()
+            self._thread = Thread(
+                target=self._run, args=(snapshot_id, self._cancellation), name="deepwiki-sync", daemon=True,
+            )
+            self._thread.start()
+            return asdict(self._status)
+
+    def status(self) -> dict:
+        with self._lock:
+            return asdict(self._status)
+
+    def cancel(self) -> bool:
+        with self._lock:
+            if self._status.state != "running" or self._status.stage == "publishing":
+                return False
+            self._cancellation.set()
+            return True
+
+    def wait(self, timeout: float | None = None) -> dict:
+        with self._lock:
+            thread = self._thread
+        if thread is not None:
+            thread.join(timeout)
+        return self.status()
+
+    def _make_provider(self) -> WikiProvider:
+        settings = MachineSettings.load(self.project.data_root)
+        return self._provider_factory(settings.codex_path, settings.model, self.project.run_root)
+
+    def _progress(self, stage: str, completed: int, total: int) -> None:
+        with self._lock:
+            self._status = replace(self._status, stage=stage, completed=completed, total=total)
+
+    def _run(self, snapshot_id: str, cancel: Event) -> None:
+        try:
+            config = self.project.load_config()
+            capture = capture_project(self.project.root, config, cancel)
+            with self._lock:
+                self._status = replace(self._status, file_count=len(capture.files), skipped=capture.skipped)
+            self.store.stage(snapshot_id, capture.files, capture.skipped, cancel)
+            try:
+                wiki = build_wiki(capture.files, config, self._make_provider(), self._progress, cancel)
+                with self._lock:
+                    if cancel.is_set():
+                        raise ScanError("同步已取消。", "cancelled")
+                    self._status = replace(self._status, stage="publishing", completed=0, total=1)
+                self.store.publish(snapshot_id, wiki, cancel)
+            except Exception:
+                self._discard(snapshot_id)
+                raise
+        except (ProjectError, ScanError, WikiError, ProviderError, StorageError) as error:
+            self._fail(snapshot_id, error.category, str(error))
+        except Exception as error:
+            self._fail(snapshot_id, "internal", f"此阶段未能完成（{type(error).__name__}）。")
+        else:
+            with self._lock:
+                self._status = replace(self._status, state="succeeded", completed=1, total=1)
+
+    def _fail(self, snapshot_id: str, category: str, message: str) -> None:
+        with self._lock:
+            stage = self._status.stage
+            state = "cancelled" if category == "cancelled" else "failed"
+            self._status = replace(self._status, state=state, error=message, error_category=category)
+        if state == "failed":
+            logger.warning("Sync task=%s stage=%s error_category=%s", snapshot_id, stage, category)
+
+    def _discard(self, snapshot_id: str) -> None:
+        try:
+            self.store.discard(snapshot_id)
+        except sqlite3.Error:
+            logger.warning("Sync task=%s error_category=discard_staged_snapshot", snapshot_id)

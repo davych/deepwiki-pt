@@ -1,0 +1,201 @@
+import logging
+import sys
+import textwrap
+from threading import Event, Timer
+from time import monotonic, sleep
+
+import pytest
+
+from deepwiki import provider as providers
+from deepwiki.provider import CodexProvider, ProviderError
+
+
+RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {"answer": {"type": "string"}},
+    "required": ["answer"],
+    "additionalProperties": False,
+}
+PRIVATE_SOURCE = "private repository contents"
+
+
+@pytest.fixture
+def codex(tmp_path, monkeypatch):
+    executable = tmp_path / "codex"
+    script = textwrap.dedent("""
+        import json
+        import os
+        from pathlib import Path
+        import subprocess
+        import sys
+        import time
+
+        arguments = sys.argv[1:]
+        if arguments == ["--version"]:
+            print("codex-cli 0.172.0")
+            sys.exit()
+
+        def setting(flag):
+            return arguments[arguments.index(flag) + 1]
+
+        assert arguments[0] == "exec" and arguments[-1] == "-"
+        assert setting("--model") == "test-model:latest"
+        assert setting("--local-provider") == "ollama"
+        assert setting("--sandbox") == "read-only"
+        disabled = [arguments[index + 1] for index, flag in enumerate(arguments) if flag == "--disable"]
+        assert {"shell_tool", "multi_agent", "goals", "view_image"} <= set(disabled)
+        instructions = next(value for value in arguments if value.startswith("model_instructions_file="))
+        assert "Do not use tools." in Path(json.loads(instructions.split("=", 1)[1])).read_text()
+        assert Path(setting("--cd")) == Path.cwd()
+        assert os.environ["HOME"] == os.environ["CODEX_HOME"] == str(Path.cwd())
+        assert os.environ["CODEX_OSS_BASE_URL"] == "http://127.0.0.1:11434/v1"
+        assert "CODEX_OSS_PORT" not in os.environ
+        assert "HTTPS_PROXY" not in os.environ and "OPENAI_API_KEY" not in os.environ
+        assert json.loads(Path(setting("--output-schema")).read_text())["type"] == "object"
+        prompt = sys.stdin.read()
+        assert all(prompt not in argument for argument in arguments)
+        print(json.dumps({"type": "turn.started"}), flush=True)
+        print(prompt, file=sys.stderr)
+
+        if "synthetic stalled" in prompt:
+            time.sleep(6)
+
+        if "spawn descendant" in prompt:
+            ready, survived = prompt.splitlines()[-2:]
+            subprocess.Popen([
+                sys.executable, "-c",
+                "from pathlib import Path; import sys, time; "
+                "Path(sys.argv[1]).touch(); time.sleep(1); Path(sys.argv[2]).touch()",
+                ready, survived,
+            ])
+            time.sleep(6)
+
+        if "synthetic failed turn" in prompt:
+            print(json.dumps({"type": "turn.failed", "error": {"message": prompt}}))
+            sys.exit()
+
+        if "synthetic context overflow" in prompt:
+            message = "request (4147 tokens) exceeds the available context size (4096 tokens)"
+            print(json.dumps({"type": "turn.failed", "error": {"message": message}}))
+            sys.exit(1)
+
+        result = '{"answer":"DeepWiki"}'
+        if "synthetic malformed" in prompt:
+            result = '{"answer":'
+        if "synthetic invalid shape" in prompt:
+            result = '{"answer":42}'
+        Path(setting("--output-last-message")).write_text(result)
+        print(json.dumps({"type": "item.completed", "item": {"text": prompt}}))
+        if "synthetic unfinished" not in prompt:
+            print(json.dumps({"type": "turn.completed"}))
+    """).strip()
+    executable.write_text(f"#!{sys.executable}\n{script}\n", encoding="utf-8")
+    executable.chmod(0o700)
+    monkeypatch.setenv("HTTPS_PROXY", "https://example.invalid")
+    monkeypatch.setenv("CODEX_OSS_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("CODEX_OSS_PORT", "9999")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    def model_info(method, path, data=None):
+        if (method, path) == ("GET", "/api/tags"):
+            return {"models": [{"name": "test-model:latest"}, {"name": "test-model:cloud"}]}
+        assert (method, path, data) == ("POST", "/api/show", {"model": "test-model:latest"})
+        return {"details": {"family": "test"}}
+
+    monkeypatch.setattr(providers, "_ollama_json", model_info)
+    return CodexProvider(str(executable), "test-model", tmp_path / "runs")
+
+
+def test_discovers_cli_and_probes_actual_generation(codex, tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    discovered = CodexProvider(None, codex.model, codex.run_root)
+    assert discovered.discover() == {
+        "codex_path": codex.codex_path,
+        "version": "0.172.0",
+        "model": "test-model",
+    }
+    assert discovered.local_models() == ["test-model:latest"]
+    assert discovered.probe() == {
+        "codex_path": codex.codex_path,
+        "version": "0.172.0",
+        "model": "test-model:latest",
+        "available": True,
+    }
+    assert list(codex.run_root.iterdir()) == []
+
+
+def test_generated_output_does_not_leak_input_into_logs(codex, caplog, capsys):
+    with caplog.at_level(logging.INFO, logger=providers.__name__):
+        assert codex.generate(PRIVATE_SOURCE, RESPONSE_SCHEMA) == {"answer": "DeepWiki"}
+    assert PRIVATE_SOURCE not in caplog.text + "".join(capsys.readouterr())
+    assert "status=completed" in caplog.text
+    assert list(codex.run_root.iterdir()) == []
+
+
+@pytest.mark.parametrize(("input_text", "category"), [
+    ("synthetic malformed", "invalid_json"),
+    ("synthetic invalid shape", "schema_mismatch"),
+    ("synthetic unfinished", "codex_incomplete"),
+    ("synthetic failed turn", "codex_execution"),
+    ("synthetic context overflow", "context_exceeded"),
+])
+def test_rejects_bad_turns_and_results(codex, input_text, category):
+    with pytest.raises(ProviderError) as caught:
+        codex.generate(f"{input_text}\n{PRIVATE_SOURCE}", RESPONSE_SCHEMA)
+    assert caught.value.category == category
+    assert PRIVATE_SOURCE not in str(caught.value)
+    assert list(codex.run_root.iterdir()) == []
+
+
+def test_missing_model_stops_before_generation_and_keeps_cli_details(codex):
+    unavailable = CodexProvider(codex.codex_path, "not-installed", codex.run_root)
+    with pytest.raises(ProviderError) as caught:
+        unavailable.probe()
+    assert caught.value.category == "model_missing"
+    assert caught.value.details["version"] == "0.172.0"
+
+
+def test_cloud_alias_is_rejected(codex, monkeypatch):
+    def model_info(_method, path, _data=None):
+        if path == "/api/tags":
+            return {"models": [{"name": "test-model:latest"}]}
+        return {"remote_model": "remote-model"}
+
+    monkeypatch.setattr(providers, "_ollama_json", model_info)
+    with pytest.raises(ProviderError) as caught:
+        codex.generate(PRIVATE_SOURCE, RESPONSE_SCHEMA)
+    assert caught.value.category == "cloud_model"
+    assert not codex.run_root.exists()
+
+
+def test_timeout_stops_a_stalled_cli(codex, monkeypatch):
+    monkeypatch.setattr(providers, "GENERATION_TIMEOUT", 0.1)
+    with pytest.raises(ProviderError) as caught:
+        codex.generate("synthetic stalled", RESPONSE_SCHEMA)
+    assert caught.value.category == "timeout"
+    assert list(codex.run_root.iterdir()) == []
+
+
+def test_cancellation_stops_cli_and_its_descendant(codex, tmp_path):
+    ready = tmp_path / "descendant-ready"
+    survived = tmp_path / "descendant-survived"
+    cancel = Event()
+
+    def cancel_when_started():
+        deadline = monotonic() + 3
+        while not ready.exists() and monotonic() < deadline:
+            sleep(0.02)
+        cancel.set()
+
+    timer = Timer(0, cancel_when_started)
+    timer.start()
+    try:
+        with pytest.raises(ProviderError) as caught:
+            codex.generate(f"spawn descendant\n{ready}\n{survived}", RESPONSE_SCHEMA, cancel=cancel)
+        assert caught.value.category == "cancelled"
+    finally:
+        timer.join()
+    assert ready.exists()
+    sleep(1.05)
+    assert not survived.exists()
+    assert list(codex.run_root.iterdir()) == []

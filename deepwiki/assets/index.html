@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DeepWiki</title>
+  <link rel="stylesheet" href="/assets/panel.css">
+  <script src="/assets/panel.js" type="module"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到内容</a>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="DeepWiki 首页"><span class="brand-mark" aria-hidden="true"></span>DeepWiki</a>
+    <span class="top-divider" aria-hidden="true"></span>
+    <span id="project-name" class="project-name">本地项目</span>
+    <div class="top-actions">
+      <span id="publication-indicator" class="publication-indicator">加载中</span>
+      <button id="sync" class="button primary" type="button" disabled><span class="sync-icon" aria-hidden="true">↻</span> Sync</button>
+    </div>
+  </header>
+  <div class="workspace">
+    <aside class="sidebar" aria-label="项目导航">
+      <nav aria-label="项目">
+        <a class="nav-item" data-view="wiki" href="/"><span class="nav-icon" aria-hidden="true">▤</span>Wiki 目录</a>
+        <a class="nav-item" data-view="search" href="/?view=search"><span class="nav-icon search-icon" aria-hidden="true"></span>源码搜索</a>
+        <a class="nav-item" data-view="sync" href="/?view=sync"><span class="nav-icon" aria-hidden="true">↻</span>同步记录</a>
+        <a class="nav-item" data-view="settings" href="/?view=settings"><span class="nav-icon" aria-hidden="true">⚙</span>本机设置</a>
+      </nav>
+      <nav id="wiki-navigation" class="wiki-navigation" aria-label="Wiki 页面" hidden>
+        <div class="section-label">Wiki 页面</div>
+        <div id="wiki-links"></div>
+      </nav>
+      <section class="mcp-panel" aria-labelledby="mcp-label">
+        <div class="mcp-title">
+          <div><h2 id="mcp-label">MCP</h2><p id="mcp-state">已关闭</p></div>
+          <label class="switch"><input id="mcp-toggle" type="checkbox" role="switch" aria-label="启用项目 MCP" disabled><span></span></label>
+        </div>
+        <div id="mcp-address" class="mcp-address" hidden>
+          <code id="mcp-url"></code>
+          <button id="copy-mcp" class="button copy-button" type="button">复制地址</button>
+        </div>
+      </section>
+    </aside>
+    <main id="main" tabindex="-1">
+      <div id="notice" role="status" hidden></div>
+      <div id="sync-progress" class="sync-progress" role="status" hidden>
+        <div><strong id="sync-phase"></strong><span id="sync-count"></span></div>
+        <button id="cancel-sync" class="button small" type="button">取消同步</button>
+      </div>
+      <div id="view" aria-busy="true"><p class="muted loading">正在读取项目…</p></div>
+    </main>
+  </div>
+  <template id="settings-template">
+    <section class="settings-panel">
+      <form id="settings-form">
+        <div class="settings-heading"><h2>Codex</h2><span class="provider-kind">通过 Ollama 在本机推理</span></div>
+        <div class="field">
+          <label for="codex-path">Codex CLI 路径</label>
+          <input id="codex-path" name="codex_path" autocomplete="off" placeholder="留空以从 PATH 自动发现">
+          <p id="codex-discovery" class="field-note">正在发现 Codex…</p>
+        </div>
+        <div class="field">
+          <label for="model">Ollama 模型</label>
+          <input id="model" name="model" list="local-models" spellcheck="false" autocomplete="off" placeholder="选择已安装的模型">
+          <datalist id="local-models"></datalist>
+          <p id="model-discovery" class="field-note">正在读取已安装模型…</p>
+        </div>
+        <div class="settings-actions">
+          <button class="button primary" type="submit">保存并检测</button>
+          <span id="provider-status" role="status"></span>
+        </div>
+      </form>
+    </section>
+  </template>
+</body>
+</html>

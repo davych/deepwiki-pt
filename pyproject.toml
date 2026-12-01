@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "local-deepwiki"
+version = "0.1.0"
+description = "Local, snapshot-based project wiki and code search"
+requires-python = ">=3.11"
+dependencies = [
+    "jsonschema>=4.23,<5",
+    "markdown-it-py>=3,<5",
+    "mcp>=1.30,<2",
+    "referencing>=0.28,<1",
+    "starlette>=1.0,<2",
+    "tree-sitter>=0.25,<0.26",
+    "tree-sitter-typescript>=0.23,<0.24",
+    "uvicorn>=0.34,<1",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10", "httpx>=0.28,<1"]
+
+[project.scripts]
+deepwiki = "deepwiki.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["deepwiki*"]
+
+[tool.setuptools.package-data]
+deepwiki = ["assets/*.html", "assets/*.css", "assets/*.js"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

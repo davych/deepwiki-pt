@@ -1,0 +1,17 @@
+{
+  "name": "deepwiki-pt",
+  "version": "0.1.0",
+  "description": "Launch a local DeepWiki project panel from npx",
+  "private": true,
+  "bin": {
+    "deepwiki": "bin/deepwiki.cjs"
+  },
+  "files": [
+    "bin/deepwiki.cjs",
+    "npm/bootstrap.py",
+    "pyproject.toml",
+    "deepwiki/**/*.py",
+    "deepwiki/assets/*"
+  ],
+  "repository": "github:davych/deepwiki-pt"
+}

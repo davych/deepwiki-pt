@@ -1,0 +1,79 @@
+# DeepWiki
+
+给现有项目启动一个只绑定到 `127.0.0.1` 的 Wiki 面板。每次点击 **Sync**，DeepWiki 都从项目当前文件重新捕获快照、生成 Wiki 并建立全文索引。页面、行号引用和 MCP 使用同一份已发布快照。
+
+## 安装和使用
+
+需要 macOS 或 Linux、Python 3.11 以上及带 FTS5 trigram 的 SQLite。本机需预先安装 Codex CLI、Ollama 和支持结构化输出的生成模型。已用 Codex CLI `0.172.0` 和 `qwen3.5:9b-q4_K_M` 验证结构化推理。
+
+### 通过 npx 从 GitHub 启动
+
+```sh
+npx --yes 'github:davych/deepwiki-pt#main' init --project /path/to/project
+```
+
+首次运行会安装并缓存 Python 依赖。已缓存的运行环境会在后续调用中复用。需要指定解释器时，可设置 `DEEPWIKI_PYTHON` 为 Python 的绝对路径。
+
+若仓库通过 GitHub SSH 密钥访问，可以把命令中的包地址替换为 `'git+ssh://git@github.com/davych/deepwiki-pt.git#main'`。如果 npm 的 Git 安装策略报错，可在包地址前加 `--allow-git=all`。严格离线时，可提前按下方的 Python 方式安装，再直接运行 CLI。
+
+### 通过 Python 安装
+
+```sh
+python3.11 -m venv .venv
+.venv/bin/python -m pip install .
+.venv/bin/deepwiki init --project /path/to/project
+```
+
+在项目目录运行 `deepwiki init` 可以省略 `--project`。首次运行会写入 `.deepwiki.toml` 并打开面板。再次运行会保留配置并打开原面板。可用 `deepwiki serve --project /path/to/project` 在前台启动，使用 `--no-browser` 跳过打开浏览器。
+
+在 **本机设置** 里选择 Ollama 模型并点 **保存并检测**。面板会展示找到的 Codex 路径和版本。若通过 PATH 找不到 Codex，可填入绝对路径。检测成功后点击 **Sync**，在 **同步记录** 查看发布结果和跳过原因。同步失败时仍可打开旧 Wiki 和快照里的源码。
+
+`.deepwiki.toml` 可随项目分发。维护者可填写主要入口、模块与需要讲清楚的跨模块流程。
+
+```toml
+[wiki]
+entry_files = ["src/main.ts"]
+
+[wiki.modules]
+"订单" = ["src/orders"]
+"库存" = ["src/inventory"]
+
+[wiki.flows]
+"取消订单后什么时候释放库存" = ["src/orders", "src/inventory", "tests/cancel.test.ts"]
+```
+
+默认排除依赖、构建目录、缓存和常见敏感文件，跳过符号链接。按目录分组并索引配置允许的文本文件，使用 Tree-sitter 提取 TypeScript、TSX 和 JavaScript 的本地相对导入及符号。每个项目使用独立的 SQLite 数据库和稳定端口。运行数据默认保存在 macOS 的 `~/Library/Application Support/DeepWiki` 或 Linux 的 `$XDG_DATA_HOME/deepwiki`，Linux 无 XDG 配置时用 `~/.local/share/deepwiki`。可用 `DEEPWIKI_DATA_DIR` 指定项目目录之外的数据位置。
+
+## MCP
+
+在面板开启 MCP 后，复制显示的回环 URL 到支持 Streamable HTTP 的客户端。工具依次支持以下操作。
+
+| 工具 | 返回内容 |
+| --- | --- |
+| `list_wiki_pages()` | 当前快照 ID、页面标题和摘要 |
+| `read_wiki_page(snapshot_id, page_id)` | 内容、关联页面及可打开的快照源码引用 |
+| `search_code(snapshot_id, query)` | 全部已收录文件中与路径、符号或文本匹配的片段 |
+
+使用同一个 `snapshot_id` 查页面和源码，能在下一次发布期间继续读取原来的证据。关闭 MCP 后，该项目的端点返回 404。
+
+## 仅回环网络运行
+
+先安装应用依赖和模型权重。macOS 可用 DeepWiki 的 `offline` 启动器给命令及其子进程施加仅回环的出网策略。用不同终端启动 Ollama 和项目面板。启动前，确保 `127.0.0.1:11434` 未被另一个 Ollama 进程占用。
+
+```sh
+deepwiki offline -- env OLLAMA_CONTEXT_LENGTH=16384 ollama serve
+deepwiki offline -- deepwiki init --project /path/to/project
+```
+
+启动器会设置 `OLLAMA_NO_CLOUD=1`。需要 MCP 问答时，用相同的 `deepwiki offline -- <本地 Agent 命令及参数>` 启动读取端，模型也指向本机。若已有常规模式面板，先停止它再离线启动。浏览器也需要纳入出网边界时，为 `init` 加 `--no-browser`，随后在同一策略下用独立的 Chromium Headless Shell 打开输出的地址。后台面板的日志位于对应项目数据目录的 `server.log`。
+
+Linux 可将 Ollama、DeepWiki 和 MCP 客户端一起放入仅启用 `lo` 的独立网络命名空间。例如在允许用户命名空间的系统上，启动 `unshare --user --map-root-user --net bash`，随后执行 `ip link set lo up`，并在该环境内运行相关进程。Ollama 启动时设置 `OLLAMA_NO_CLOUD=1`、`OLLAMA_HOST=127.0.0.1:11434`。使用 `init --no-browser` 并在同一命名空间内访问面板。
+
+## 测试
+
+```sh
+python -m pip install '.[test]'
+python -m pytest -q
+```
+
+测试使用临时项目，覆盖增删改、快照冻结、跨模块证据、无效结果回滚、全量搜索、三个 MCP 工具和项目隔离。测试的 Codex 替身覆盖超时、取消和结果校验。
