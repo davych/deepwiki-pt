@@ -24,7 +24,7 @@ python3.11 -m venv .venv
 .venv/bin/deepwiki init --project /path/to/project
 ```
 
-在项目目录运行 `deepwiki init` 可以省略 `--project`。首次运行会写入 `.deepwiki.toml` 并打开面板。再次运行会保留配置并打开原面板。可用 `deepwiki serve --project /path/to/project` 在前台启动，使用 `--no-browser` 跳过打开浏览器。
+在项目目录运行 `deepwiki init` 可以省略 `--project`。首次运行会写入 `.deepwiki.toml` 并打开面板。再次运行会核对后台面板的构建标识。如果已安装不同版本，`init` 会将空闲的面板重启到已安装版本，继续使用同一端口和数据目录。正在同步或检测模型时，请等任务结束后重试。首次从不支持自动升级的版本迁移时，请先停止旧进程，再运行 `init`。可用 `deepwiki serve --project /path/to/project` 在前台启动，使用 `--no-browser` 跳过打开浏览器。
 
 在 **本机设置** 中为 **规划 Wiki** 和 **撰写 Wiki 页面** 分别选择 Provider、模型及该模型支持的推理强度，再点 **保存并检测**。规划阶段决定页面主题、问题和参考文件。撰写阶段根据规划及源码证据生成正文和引用。面板会展示找到的 Codex 路径和版本。若通过 PATH 找不到 Codex，可填入绝对路径。检测成功后点击 **Sync**，在 **同步记录** 查看发布结果和跳过原因。同步失败时仍可打开旧 Wiki 和快照里的源码。
 

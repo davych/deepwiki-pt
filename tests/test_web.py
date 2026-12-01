@@ -1,6 +1,7 @@
 import asyncio
 import json
 import time
+from threading import Event
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -8,6 +9,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from starlette.testclient import TestClient
 
+from deepwiki.build import BUILD_ID
 from deepwiki.project import Project
 from deepwiki.web import create_app
 
@@ -61,6 +63,10 @@ def _write(root, relative, content):
 def _published(client, expected="succeeded"):
     accepted = client.post("/api/sync", headers=PANEL)
     assert accepted.status_code == 202
+    return _wait_for_sync(client, expected)
+
+
+def _wait_for_sync(client, expected="succeeded"):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         state = client.get("/api/state").json()
@@ -230,3 +236,66 @@ def test_settings_migrate_and_configure_each_llm_task(tmp_path):
             response = client.put("/api/settings", headers=PANEL, content=json.dumps(invalid_settings))
             assert response.status_code == 400
         assert client.get("/api/settings").json() == configured
+
+
+def test_panel_shutdown_protects_active_sync_and_preserves_publication(tmp_path):
+    root = tmp_path / "shop"
+    root.mkdir()
+    _write(root, ORDER, "export function cancel() { bus.emit('OrderCancelled'); }\n")
+    _write(root, STOCK, "bus.on('OrderCancelled', releaseInventory);\n")
+    _write(root, TEST, "test('releases inventory', () => cancel());\n")
+    project = Project.open(root, initialize=True, data_root=tmp_path / "data")
+    model = TestModel()
+    entered = Event()
+    release = Event()
+    stopped = Event()
+    shutdown_headers = {**PANEL, "Authorization": "Bearer fixture-shutdown-token"}
+    app = create_app(
+        project, provider_factory=lambda *_, **__: model,
+        shutdown_token="fixture-shutdown-token", on_shutdown=stopped.set,
+    )
+
+    with TestClient(app, base_url=project.url) as client:
+        health = client.get("/api/health").json()
+        assert health["build_id"] == BUILD_ID
+        assert health["can_shutdown"] is True
+        assert client.post("/api/shutdown", headers=PANEL).status_code == 403
+        foreign_headers = {**shutdown_headers, "Origin": "https://example.org"}
+        assert client.post("/api/shutdown", headers=foreign_headers).status_code == 403
+        first_id = _published(client)["publication"]["snapshot_id"]
+
+        generate = model.generate
+
+        def pause_generation(prompt, schema, *, cancel):
+            entered.set()
+            assert release.wait(5)
+            return generate(prompt, schema, cancel=cancel)
+
+        model.generate = pause_generation
+        second = client.post("/api/sync", headers=PANEL)
+        assert second.status_code == 202
+        try:
+            assert entered.wait(5)
+            assert client.post("/api/shutdown", headers=shutdown_headers).status_code == 409
+            assert not stopped.is_set()
+            state = client.get("/api/state").json()
+            assert state["sync"]["state"] == "running"
+            assert state["publication"]["snapshot_id"] == first_id
+        finally:
+            release.set()
+
+        _wait_for_sync(client)
+        second_id = client.get("/api/state").json()["publication"]["snapshot_id"]
+        assert second_id == second.json()["snapshot_id"]
+
+        shutdown = client.post("/api/shutdown", headers=shutdown_headers)
+        assert shutdown.status_code == 202
+        assert shutdown.json() == {"stopping": True}
+        assert stopped.is_set()
+        assert client.post("/api/sync", headers=PANEL).status_code == 409
+
+    reopened = Project.open(root, data_root=project.data_root)
+    assert reopened.url == project.url
+    with TestClient(create_app(reopened), base_url=reopened.url) as client:
+        assert client.get("/api/state").json()["publication"]["snapshot_id"] == second_id
+        assert client.get("/api/health").json()["can_shutdown"] is False

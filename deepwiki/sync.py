@@ -36,11 +36,14 @@ class Sync:
         self._status = SyncStatus()
         self._thread: Thread | None = None
         self._cancellation = Event()
+        self._shutting_down = False
 
     def start(self) -> dict:
         with self._lock:
+            if self._shutting_down:
+                raise RuntimeError("面板正在关闭。")
             if self._status.state == "running":
-                raise RuntimeError("此项目正在同步。")
+                raise RuntimeError("已有一次同步在进行。")
             snapshot_id = uuid4().hex
             self._status = SyncStatus(state="running", stage="scan", snapshot_id=snapshot_id)
             self._cancellation = Event()
@@ -53,6 +56,13 @@ class Sync:
     def status(self) -> dict:
         with self._lock:
             return asdict(self._status)
+
+    def prepare_shutdown(self) -> bool:
+        with self._lock:
+            if self._status.state == "running":
+                return False
+            self._shutting_down = True
+            return True
 
     def cancel(self) -> bool:
         with self._lock:

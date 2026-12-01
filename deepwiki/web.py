@@ -1,7 +1,9 @@
 """Serve the panel and its read-only MCP tools against one project's store."""
 
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from hmac import compare_digest
 import json
 import os
 from pathlib import Path
@@ -12,12 +14,14 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
+from .build import BUILD_ID
 from .project import LLM_PROVIDERS, LLMSettings, MachineSettings, Project
 from .provider import CodexProvider, ProviderError
 from .storage import Store
@@ -149,12 +153,16 @@ class LocalRequests:
         await self.app(scope, receive, respond)
 
 
-def create_app(project: Project, provider_factory=None) -> Starlette:
+def create_app(
+    project: Project, provider_factory=None, *,
+    shutdown_token: str | None = None, on_shutdown: Callable[[], Awaitable[None] | None] | None = None,
+) -> Starlette:
     store = Store(project.database)
     sync = Sync(project, store, provider_factory=provider_factory)
     mcp = _make_mcp(project, store)
     mcp_app = mcp.streamable_http_app()
     probe_lock = Lock()
+    shutdown_authorization = f"Bearer {shutdown_token}".encode() if shutdown_token else None
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -176,7 +184,22 @@ def create_app(project: Project, provider_factory=None) -> Starlette:
         return JSONResponse({
             "project_id": project.project_id,
             "macos_loopback": os.environ.get("DEEPWIKI_MACOS_LOOPBACK") == "1",
+            "build_id": BUILD_ID,
+            "can_shutdown": shutdown_authorization is not None and on_shutdown is not None,
         })
+
+    async def shutdown(request: Request) -> JSONResponse:
+        if shutdown_authorization is None or on_shutdown is None:
+            return _error("此面板不支持由启动器关闭。", 404)
+        if not compare_digest(request.headers.get("authorization", "").encode(), shutdown_authorization):
+            return _error("无法验证启动器的关闭请求。", 403)
+        if not probe_lock.acquire(blocking=False):
+            return _error("面板正在检测模型或关闭。", 409)
+        if not sync.prepare_shutdown():
+            probe_lock.release()
+            return _error("此项目正在同步。", 409)
+        # The accepted shutdown keeps the probe lock held until this server exits.
+        return JSONResponse({"stopping": True}, status_code=202, background=BackgroundTask(on_shutdown))
 
     def state(_request: Request) -> JSONResponse:
         enabled = store.mcp_enabled()
@@ -193,8 +216,8 @@ def create_app(project: Project, provider_factory=None) -> Starlette:
     def start_sync(_request: Request) -> JSONResponse:
         try:
             return JSONResponse(sync.start(), status_code=202)
-        except RuntimeError:
-            return _error("已有一次同步在进行。", 409)
+        except RuntimeError as error:
+            return _error(str(error), 409)
 
     def cancel_sync(_request: Request) -> JSONResponse:
         return JSONResponse({"cancelled": sync.cancel()})
@@ -280,6 +303,7 @@ def create_app(project: Project, provider_factory=None) -> Starlette:
         routes=[
             Route("/", index),
             Route("/api/health", health),
+            Route("/api/shutdown", shutdown, methods=["POST"]),
             Route("/api/state", state),
             Route("/api/sync", start_sync, methods=["POST"]),
             Route("/api/sync", cancel_sync, methods=["DELETE"]),
