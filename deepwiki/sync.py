@@ -1,9 +1,7 @@
 import logging
 import sqlite3
 from dataclasses import asdict, dataclass, field, replace
-from pathlib import Path
 from threading import Event, Lock, Thread
-from typing import Callable
 from uuid import uuid4
 
 from .project import MachineSettings, Project, ProjectError
@@ -30,9 +28,7 @@ class SyncStatus:
 
 
 class Sync:
-    def __init__(
-        self, project: Project, store: Store, provider_factory: Callable[[str | None, str, Path], WikiProvider] | None = None,
-    ) -> None:
+    def __init__(self, project: Project, store: Store, provider_factory=None) -> None:
         self.project = project
         self.store = store
         self._provider_factory = provider_factory or CodexProvider
@@ -72,9 +68,11 @@ class Sync:
             thread.join(timeout)
         return self.status()
 
-    def _make_provider(self) -> WikiProvider:
-        settings = MachineSettings.load(self.project.data_root)
-        return self._provider_factory(settings.codex_path, settings.model, self.project.run_root)
+    def _make_provider(self, settings: MachineSettings, task: str) -> WikiProvider:
+        llm = settings.for_task(task)
+        return self._provider_factory(
+            settings.codex_path, llm.model, self.project.run_root, provider=llm.provider, effort=llm.effort,
+        )
 
     def _progress(self, stage: str, completed: int, total: int) -> None:
         with self._lock:
@@ -88,7 +86,11 @@ class Sync:
                 self._status = replace(self._status, file_count=len(capture.files), skipped=capture.skipped)
             self.store.stage(snapshot_id, capture.files, capture.skipped, cancel)
             try:
-                wiki = build_wiki(capture.files, config, self._make_provider(), self._progress, cancel)
+                settings = MachineSettings.load(self.project.data_root)
+                wiki = build_wiki(
+                    capture.files, config, self._make_provider(settings, "planning"), self._progress, cancel,
+                    writing_provider=self._make_provider(settings, "writing"),
+                )
                 with self._lock:
                     if cancel.is_set():
                         raise ScanError("同步已取消。", "cancelled")

@@ -1,6 +1,7 @@
 """Serve the panel and its read-only MCP tools against one project's store."""
 
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
-from .project import MachineSettings, Project
+from .project import LLM_PROVIDERS, LLMSettings, MachineSettings, Project
 from .provider import CodexProvider, ProviderError
 from .storage import Store
 from .sync import Sync
@@ -164,9 +165,9 @@ def create_app(project: Project, provider_factory=None) -> Starlette:
                 sync.cancel()
                 await run_in_threadpool(sync.wait, 8)
 
-    def make_provider(settings: MachineSettings):
+    def make_provider(settings: MachineSettings, llm: LLMSettings):
         factory = provider_factory or CodexProvider
-        return factory(settings.codex_path, settings.model, project.run_root)
+        return factory(settings.codex_path, llm.model, project.run_root, provider=llm.provider, effort=llm.effort)
 
     def index(_request: Request) -> FileResponse:
         return FileResponse(ASSETS / "index.html")
@@ -224,39 +225,44 @@ def create_app(project: Project, provider_factory=None) -> Starlette:
         return JSONResponse({"enabled": enabled, "url": f"{project.url}/mcp" if enabled else None})
 
     def settings(_request: Request) -> JSONResponse:
-        saved = MachineSettings.load(project.data_root)
-        return JSONResponse({"codex_path": saved.codex_path or "", "model": saved.model})
+        return settings_response(MachineSettings.load(project.data_root))
+
+    def settings_response(saved: MachineSettings) -> JSONResponse:
+        return JSONResponse({**asdict(saved), "codex_path": saved.codex_path or ""})
 
     async def save_settings(request: Request) -> JSONResponse:
-        data = await _read_settings(request)
-        path = data.get("codex_path", "")
-        model = data.get("model", "")
-        if not isinstance(path, str) or not isinstance(model, str) or len(path) > 4096 or len(model) > 256:
-            return _error("Codex 路径或模型名称无效。")
-        if path.strip() and not Path(path.strip()).is_absolute():
-            return _error("请填写 Codex CLI 的绝对路径。")
-        saved = MachineSettings(codex_path=path.strip() or None, model=model.strip())
+        saved = MachineSettings.from_dict(await _read_settings(request))
         await run_in_threadpool(saved.save, project.data_root)
-        return settings(request)
+        return settings_response(saved)
 
-    def discover_provider(_request: Request) -> JSONResponse:
-        provider = make_provider(MachineSettings.load(project.data_root))
+    def discover_provider(request: Request) -> JSONResponse:
+        name = request.query_params.get("provider", "")
+        if name and name not in LLM_PROVIDERS:
+            return _error("请选择 Codex 或 Ollama 作为 Provider。")
+        provider = make_provider(MachineSettings.load(project.data_root), LLMSettings(provider=name))
         result = {}
         try:
             result["cli"] = provider.discover()
         except ProviderError as error:
             result["cli_error"] = str(error)
-        try:
-            result["models"] = provider.local_models()
-        except ProviderError as error:
-            result["models_error"] = str(error)
+        if name:
+            try:
+                result["models"] = provider.available_models()
+            except ProviderError as error:
+                result["models_error"] = str(error)
         return JSONResponse(result)
 
-    def probe_provider(_request: Request) -> JSONResponse:
+    async def probe_provider(request: Request) -> JSONResponse:
+        data = await _read_settings(request)
+        return await run_in_threadpool(probe_task, data.get("task", ""))
+
+    def probe_task(task: str) -> JSONResponse:
+        settings = MachineSettings.load(project.data_root)
+        llm = settings.for_task(task)
         if not probe_lock.acquire(blocking=False):
             return _error("已有一次模型检查在进行。", 409)
         try:
-            return JSONResponse(make_provider(MachineSettings.load(project.data_root)).probe())
+            return JSONResponse(make_provider(settings, llm).probe())
         except ProviderError as error:
             return _error(str(error), 422, category=error.category, **getattr(error, "details", {}))
         finally:

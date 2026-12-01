@@ -51,25 +51,50 @@
     </main>
   </div>
   <template id="settings-template">
-    <section class="settings-panel">
-      <form id="settings-form">
-        <div class="settings-heading"><h2>Codex</h2><span class="provider-kind">通过 Ollama 在本机推理</span></div>
-        <div class="field">
+    <form id="settings-form" class="settings-panel">
+      <fieldset id="settings-fields" class="settings-fields">
+        <div id="model-settings"></div>
+        <div class="field settings-cli">
           <label for="codex-path">Codex CLI 路径</label>
-          <input id="codex-path" name="codex_path" autocomplete="off" placeholder="留空以从 PATH 自动发现">
-          <p id="codex-discovery" class="field-note">正在发现 Codex…</p>
+          <input id="codex-path" name="codex_path" autocomplete="off" spellcheck="false"
+            placeholder="留空以从 PATH 自动发现" aria-describedby="codex-discovery">
+          <p id="codex-discovery" class="field-note" role="status">正在查找 Codex CLI…</p>
         </div>
+      </fieldset>
+      <div class="settings-actions">
+        <button id="save-settings" class="button primary" type="submit">保存并检测</button>
+        <p id="settings-status" class="settings-feedback" role="status"></p>
+      </div>
+    </form>
+  </template>
+  <template id="model-settings-template">
+    <section class="model-settings">
+      <h2></h2>
+      <p class="model-purpose"></p>
+      <div class="model-fields">
         <div class="field">
-          <label for="model">Ollama 模型</label>
-          <input id="model" name="model" list="local-models" spellcheck="false" autocomplete="off" placeholder="选择已安装的模型">
-          <datalist id="local-models"></datalist>
-          <p id="model-discovery" class="field-note">正在读取已安装模型…</p>
+          <label>模型提供方</label>
+          <select data-field="provider">
+            <option value="">选择提供方</option>
+            <option value="codex">Codex（云端）</option>
+            <option value="ollama">Ollama（本机）</option>
+          </select>
         </div>
-        <div class="settings-actions">
-          <button class="button primary" type="submit">保存并检测</button>
-          <span id="provider-status" role="status"></span>
+        <div class="field" hidden>
+          <label>模型</label>
+          <select data-field="model"></select>
         </div>
-      </form>
+        <div class="field" hidden>
+          <label>推理强度（Effort）</label>
+          <select data-field="effort"></select>
+        </div>
+      </div>
+      <p class="field-note" data-provider-note hidden></p>
+      <div class="model-discovery" hidden>
+        <p class="field-note" data-model-note role="status"></p>
+        <button class="model-retry" type="button" hidden>重新读取模型</button>
+      </div>
+      <p class="settings-feedback" role="status"></p>
     </section>
   </template>
 </body>

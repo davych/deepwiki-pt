@@ -20,8 +20,8 @@
 [hidden] { display: none !important; }
 body { margin: 0; }
 a { color: var(--green); text-underline-offset: 3px; }
-a, button, input { -webkit-tap-highlight-color: transparent; }
-button, input { font: inherit; }
+a, button, input, select { -webkit-tap-highlight-color: transparent; }
+button, input, select { font: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: default; opacity: .58; }
 :focus-visible { outline: 2px solid #28745f; outline-offset: 3px; }
@@ -108,7 +108,7 @@ main { min-width: 0; width: 100%; max-width: 1150px; padding: 51px clamp(27px, 5
 .related { padding-top: 16px; border-top: 1px solid var(--line); }
 .related ul { padding-left: 20px; }
 .search-form { display: flex; gap: 9px; margin-bottom: 20px; }
-.field input, .search-form input { padding: 8px 11px; min-width: 0; width: 100%; border: 1px solid #bcc5bc; border-radius: 5px; background: var(--white); color: var(--ink); }
+.field input, .field select, .search-form input { padding: 8px 11px; min-width: 0; width: 100%; border: 1px solid #bcc5bc; border-radius: 5px; background: var(--white); color: var(--ink); }
 .result-item { min-width: 0; }
 .result-item a { overflow-wrap: anywhere; font: .87rem/1.5 var(--mono); }
 .result-item pre { margin-bottom: 0; }
@@ -121,15 +121,24 @@ main { min-width: 0; width: 100%; max-width: 1150px; padding: 51px clamp(27px, 5
 .line-number { position: sticky; left: 0; min-width: 55px; display: inline-block; text-align: right; padding-right: 12px; background: var(--sidebar); color: var(--muted); text-decoration: none; margin-right: 11px; }
 .source-line.is-target { background: #e7f0e2; }
 .source-line.is-target .line-number { color: var(--green); background: #d5e5d2; }
-.settings-panel { max-width: 610px; }
-.settings-heading { padding: 14px 0 18px; margin-bottom: 18px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
-.provider-kind { color: var(--muted); font-size: .87rem; }
-.field { margin-bottom: 20px; }
+.settings-panel { max-width: 810px; }
+.settings-fields { min-width: 0; margin: 0; padding: 0; border: 0; }
+.model-settings, .settings-cli { border-top: 1px solid var(--line); padding: 20px 0; }
+.model-purpose { color: var(--muted); max-width: 65ch; margin: 5px 0 17px; }
+.model-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 1fr); gap: 12px 16px; }
+.model-fields select { min-height: 43px; text-overflow: ellipsis; }
+.field select:disabled { color: var(--muted); background: var(--sidebar); }
 .field label { display: block; font-weight: 630; margin-bottom: 5px; }
 .field-note { font-size: .82rem; margin: 5px 0 0; overflow-wrap: anywhere; }
+.model-settings > .field-note { margin-top: 9px; }
+.model-discovery { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 12px; }
+.model-retry { border: 0; padding: 6px 0; background: transparent; color: var(--green); font-size: .82rem; text-decoration: underline; text-underline-offset: 3px; }
+.settings-cli input { max-width: 465px; }
 .settings-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
-#provider-status { color: var(--green); }
-#provider-status.error { color: var(--error); }
+.settings-feedback { color: var(--muted); font-size: .88rem; }
+.model-settings > .settings-feedback:not(:empty) { margin-top: 9px; }
+.settings-feedback[data-state="ready"] { color: var(--green); }
+.settings-feedback[data-state="error"] { color: var(--error); }
 .facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 7px 16px; align-items: baseline; margin-bottom: 26px; }
 .facts dt { color: var(--muted); font-size: .88rem; }
 .facts dd { margin: 0; overflow-wrap: anywhere; }
@@ -138,6 +147,9 @@ main { min-width: 0; width: 100%; max-width: 1150px; padding: 51px clamp(27px, 5
 .skips th { color: var(--muted); font-size: .82rem; }
 .skips code { font-size: .84rem; overflow-wrap: anywhere; }
 
+@media (761px <= width <= 1000px), (max-width: 600px) {
+  .model-fields { grid-template-columns: minmax(0, 1fr); }
+}
 @media (max-width: 760px) {
   .topbar { min-height: 58px; padding: 0 16px; gap: 10px; }
   .top-divider, .publication-indicator { display: none; }

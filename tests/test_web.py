@@ -110,7 +110,7 @@ def test_sync_markdown_search_and_mcp_share_a_published_snapshot(tmp_path):
     assert config.read_bytes() == configured
 
     model = TestModel()
-    app = create_app(project, provider_factory=lambda *_: model)
+    app = create_app(project, provider_factory=lambda *_, **__: model)
     with TestClient(app, base_url=project.url) as client:
         assert "DeepWiki" in client.get("/").text
         assert client.get("/api/state").json()["publication"] is None
@@ -159,3 +159,74 @@ def test_sync_markdown_search_and_mcp_share_a_published_snapshot(tmp_path):
     with TestClient(create_app(another), base_url=another.url) as client:
         assert client.get("/api/state").json()["publication"] is None
         assert client.get("/mcp").status_code == 404
+
+
+def test_settings_migrate_and_configure_each_llm_task(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    project = Project.open(root, initialize=True, data_root=tmp_path / "data")
+    codex_path = "/opt/local/bin/codex"
+    unconfigured = {"provider": "", "model": "", "effort": "default"}
+    local = {"provider": "ollama", "model": "local:latest", "effort": "default"}
+    local_with_thinking = {**local, "effort": "on"}
+    cloud = {"provider": "codex", "model": "cloud-model", "effort": "high"}
+    cloud_models = [{"name": "cloud-model", "efforts": ["low", "high"], "default_effort": "low"}]
+    local_models = [{"name": "local:latest", "efforts": ["none", "on"], "default_effort": "on"}]
+    probes = []
+
+    def make_provider(path, model, run_root, *, provider, effort):
+        assert path == codex_path
+        assert run_root == project.run_root
+
+        class ConfiguredProvider:
+            def discover(self):
+                return {"codex_path": path, "version": "1.0.0"}
+
+            def available_models(self):
+                return cloud_models if provider == "codex" else local_models
+
+            def probe(self):
+                probes.append({"provider": provider, "model": model, "effort": effort})
+                return {"available": True}
+
+        return ConfiguredProvider()
+
+    app = create_app(project, provider_factory=make_provider)
+    with TestClient(app, base_url=project.url) as client:
+        assert client.get("/api/settings").json() == {
+            "codex_path": "", "planning": unconfigured, "writing": unconfigured,
+        }
+
+        legacy = {"codex_path": codex_path, "model": "local:latest"}
+        (project.data_root / "settings.json").write_text(json.dumps(legacy), encoding="utf-8")
+        assert client.get("/api/settings").json() == {
+            "codex_path": codex_path, "planning": local, "writing": local,
+        }
+
+        configured = {"codex_path": codex_path, "planning": cloud, "writing": local_with_thinking}
+        saved = client.put("/api/settings", headers=PANEL, json=configured)
+        assert saved.status_code == 200, saved.json()
+        assert client.get("/api/settings").json() == configured
+
+        for provider, models in [("codex", cloud_models), ("ollama", local_models)]:
+            discovered = client.get("/api/provider", params={"provider": provider})
+            assert discovered.status_code == 200
+            assert discovered.json()["models"] == models
+        assert client.get("/api/provider", params={"provider": "unknown"}).status_code == 400
+
+        for task in ("planning", "writing"):
+            probe = client.post("/api/provider/probe", headers=PANEL, json={"task": task})
+            assert probe.status_code == 200
+            assert probe.json()["available"]
+        assert probes == [cloud, local_with_thinking]
+        assert client.post("/api/provider/probe", headers=PANEL, json={"task": "unknown"}).status_code == 400
+
+        for invalid_settings in (
+            {**configured, "writing": {**local, "provider": "unknown"}},
+            {**configured, "writing": {**local_with_thinking, "model": ""}},
+            {**configured, "planning": {**cloud, "effort": "on"}},
+            {**configured, "codex_path": "/\ud800"},
+        ):
+            response = client.put("/api/settings", headers=PANEL, content=json.dumps(invalid_settings))
+            assert response.status_code == 400
+        assert client.get("/api/settings").json() == configured

@@ -5,7 +5,7 @@ import stat
 import sys
 import tomllib
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
@@ -30,6 +30,9 @@ DEFAULT_EXCLUDE = (
     "Cargo.lock", "composer.lock", "*.min.js", "*.min.css",
 )
 DEFAULT_MAX_FILE_BYTES = 512 * 1024
+LLM_PROVIDERS = ("codex", "ollama")
+LLM_EFFORTS = ("default", "none", "minimal", "low", "medium", "high", "xhigh", "max")
+LLM_TASKS = ("planning", "writing")
 
 
 class ProjectError(ValueError):
@@ -120,21 +123,73 @@ class Project:
 
 
 @dataclass(frozen=True)
-class MachineSettings:
-    codex_path: str | None = None
+class LLMSettings:
+    provider: str = ""
     model: str = ""
+    effort: str = "default"
 
     def __post_init__(self) -> None:
-        if self.codex_path is not None and (
+        if self.provider not in ("", *LLM_PROVIDERS):
+            raise ProjectError("请选择 Codex 或 Ollama 作为 Provider。")
+        if not isinstance(self.model, str) or len(self.model) > 200 or any(
+            char.isspace() or not char.isprintable() for char in self.model
+        ):
+            raise ProjectError("请输入有效的模型名称。")
+        allowed_efforts = (*LLM_EFFORTS, "on") if self.provider == "ollama" else LLM_EFFORTS
+        if self.effort not in allowed_efforts:
+            raise ProjectError("请选择有效的推理强度。")
+        if not self.provider and (self.model or self.effort != "default"):
+            raise ProjectError("请先选择 Provider。")
+        if not self.model and self.effort != "default":
+            raise ProjectError("请先选择模型。")
+
+    @classmethod
+    def from_dict(cls, values: object) -> "LLMSettings":
+        if not isinstance(values, dict):
+            raise ProjectError("每个 Wiki 阶段的模型设置必须是 JSON 对象。")
+        return cls(values.get("provider", ""), values.get("model", ""), values.get("effort", "default"))
+
+
+@dataclass(frozen=True)
+class MachineSettings:
+    codex_path: str | None = None
+    planning: LLMSettings = LLMSettings()
+    writing: LLMSettings = LLMSettings()
+
+    def __post_init__(self) -> None:
+        if self.codex_path is None:
+            return
+        if (
             not isinstance(self.codex_path, str)
+            or len(self.codex_path) > 4096
             or "\0" in self.codex_path
             or not Path(self.codex_path).is_absolute()
         ):
             raise ProjectError("请填写 Codex 的绝对路径，或留空以使用 PATH。")
-        if not isinstance(self.model, str) or len(self.model) > 200 or any(
-            char.isspace() or not char.isprintable() for char in self.model
-        ):
-            raise ProjectError("请填写本机已安装的 Ollama 模型名称。")
+        try:
+            self.codex_path.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ProjectError("Codex CLI 路径必须是有效的 UTF-8 文本。") from None
+
+    def for_task(self, task: str) -> LLMSettings:
+        if task not in LLM_TASKS:
+            raise ProjectError("请选择 Wiki 规划或页面撰写。")
+        return getattr(self, task)
+
+    @classmethod
+    def from_dict(cls, values: dict) -> "MachineSettings":
+        path = values.get("codex_path")
+        if isinstance(path, str):
+            path = path.strip() or None
+        if "model" in values and not any(task in values for task in LLM_TASKS):
+            model = values["model"]
+            legacy = LLMSettings("ollama", model) if model != "" else LLMSettings()
+            return cls(path, legacy, legacy)
+        return cls(
+            path,
+            LLMSettings.from_dict(values.get("planning", {})),
+            LLMSettings.from_dict(values.get("writing", {})),
+        )
 
     @classmethod
     def load(cls, data_root: Path) -> "MachineSettings":
@@ -146,12 +201,12 @@ class MachineSettings:
             raise ProjectError("无法读取本机的 DeepWiki 设置。") from None
         if not isinstance(values, dict):
             raise ProjectError("本机的 DeepWiki 设置必须是 JSON 对象。")
-        return cls(codex_path=values.get("codex_path"), model=values.get("model", ""))
+        return cls.from_dict(values)
 
     def save(self, data_root: Path) -> None:
         try:
             data_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-            settings = json.dumps({"codex_path": self.codex_path, "model": self.model}) + "\n"
+            settings = json.dumps(asdict(self)) + "\n"
             _write_text(data_root / "settings.json", settings, keep_existing=False)
         except OSError:
             raise ProjectError("无法保存本机的 DeepWiki 设置。") from None

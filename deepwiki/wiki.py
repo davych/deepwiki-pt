@@ -436,6 +436,8 @@ def build_wiki(
     provider: WikiProvider,
     progress: Callable[[str, int, int], None],
     cancel: Event,
+    *,
+    writing_provider: WikiProvider | None = None,
 ) -> WikiBuild:
     progress("graph", 0, len(files))
     graph = analyze_sources(files, lambda: _check_cancel(cancel))
@@ -466,6 +468,8 @@ def build_wiki(
     page_ids = {page["page_id"] for page in directory}
     terminology = [{"term": item["term"], "definition": item["definition"]} for item in glossary]
     pages = []
+    if writing_provider is None:
+        writing_provider = provider
     progress("writing", 0, len(directory))
     for page in directory:
         paths = _write_paths(page, sources, graph, context["configured_flows"])
@@ -485,7 +489,7 @@ def build_wiki(
             "glossary": terminology,
             "page": page,
         }
-        draft = _request(provider, "write_wiki_page", payload, snippets, PAGE_SCHEMA, cancel)
+        draft = _request(writing_provider, "write_wiki_page", payload, snippets, PAGE_SCHEMA, cancel)
         pages.append(_validate_page(page, draft, page_ids, {snippet.id: snippet for snippet in snippets}))
         progress("writing", len(pages), len(directory))
     return WikiBuild(pages, glossary, graph.imports, graph.symbols)

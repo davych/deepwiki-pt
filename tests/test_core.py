@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from deepwiki import scan
-from deepwiki.project import CONFIG_NAME, MachineSettings, Project
+from deepwiki.project import CONFIG_NAME, LLMSettings, MachineSettings, Project
 from deepwiki.provider import ProviderError
 from deepwiki.scan import ScanError, capture_project
 from deepwiki.storage import StorageError, Store
@@ -39,7 +39,8 @@ def test_init_preserves_config_and_isolates_projects(project: Project) -> None:
     assert other.port != project.port
     assert other.database != project.database
 
-    settings = MachineSettings("/opt/local/bin/codex", "local:latest")
+    local_model = LLMSettings("ollama", "local:latest")
+    settings = MachineSettings("/opt/local/bin/codex", local_model, local_model)
     settings.save(project.data_root)
     assert MachineSettings.load(other.data_root) == settings
     store = Store(project.database)
@@ -169,11 +170,13 @@ def test_store_publishes_index_source_and_pages_together(project: Project) -> No
 class ScriptedProvider:
     def __init__(self, defect: str | None = None) -> None:
         self.defect = defect
+        self.tasks: list[str] = []
         self.started = Event()
         self.resume = Event()
 
     def generate(self, prompt: str, schema: dict, *, cancel: Event | None = None) -> dict:
         task = json.loads(prompt)
+        self.tasks.append(task["task"])
         if task["task"] == "plan_wiki":
             self.started.set()
             if self.defect == "pause":
@@ -211,7 +214,7 @@ def test_sync_rebuilds_snapshot_after_add_modify_delete_and_keeps_prior_publicat
     source.write_text("export const oldOrderEvent = 1;")
     (project.root / "delete-me.md").write_text("Historical documentation")
     provider = ScriptedProvider()
-    sync = Sync(project, store, lambda *_: provider)
+    sync = Sync(project, store, lambda *_, **__: provider)
 
     first = sync.start()["snapshot_id"]
     assert sync.wait(5)["state"] == "succeeded"
@@ -253,11 +256,41 @@ def test_sync_rebuilds_snapshot_after_add_modify_delete_and_keeps_prior_publicat
         store.read_source(failed, "orders/cancel.ts")
 
 
+def test_sync_uses_the_saved_provider_for_each_stage(project: Project) -> None:
+    store = Store(project.database)
+    orders = project.root / "orders"
+    orders.mkdir()
+    (orders / "cancel.ts").write_text("export const cancelled = true;")
+    codex_path = "/opt/local/bin/codex"
+    planning = LLMSettings("codex", "cloud-model", "high")
+    writing = LLMSettings("ollama", "local:latest")
+    MachineSettings(codex_path, planning, writing).save(project.data_root)
+
+    configured_providers = {}
+
+    def make_provider(path, model, run_root, *, provider, effort):
+        assert path == codex_path
+        assert run_root == project.run_root
+        scripted = ScriptedProvider()
+        configured_providers[provider, model, effort] = scripted
+        return scripted
+
+    sync = Sync(project, store, make_provider)
+    snapshot = sync.start()["snapshot_id"]
+    status = sync.wait(5)
+    assert status["state"] == "succeeded", status
+    assert {settings: provider.tasks for settings, provider in configured_providers.items()} == {
+        ("codex", "cloud-model", "high"): ["plan_wiki"],
+        ("ollama", "local:latest", "default"): ["write_wiki_page"],
+    }
+    assert store.published()["snapshot_id"] == snapshot
+
+
 def test_sync_cancellation_does_not_publish(project: Project) -> None:
     store = Store(project.database)
     (project.root / "main.ts").write_text("export const main = 1;")
     provider = ScriptedProvider("cancel")
-    sync = Sync(project, store, lambda *_: provider)
+    sync = Sync(project, store, lambda *_, **__: provider)
     snapshot = sync.start()["snapshot_id"]
     assert provider.started.wait(5)
     assert sync.cancel()

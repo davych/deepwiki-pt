@@ -19,10 +19,15 @@ RESPONSE_SCHEMA = {
 PRIVATE_SOURCE = "private repository contents"
 
 
+def _write_cli(executable, script):
+    executable.write_text(f"#!{sys.executable}\n{textwrap.dedent(script).strip()}\n", encoding="utf-8")
+    executable.chmod(0o700)
+
+
 @pytest.fixture
 def codex(tmp_path, monkeypatch):
     executable = tmp_path / "codex"
-    script = textwrap.dedent("""
+    _write_cli(executable, """
         import json
         import os
         from pathlib import Path
@@ -88,9 +93,7 @@ def codex(tmp_path, monkeypatch):
         print(json.dumps({"type": "item.completed", "item": {"text": prompt}}))
         if "synthetic unfinished" not in prompt:
             print(json.dumps({"type": "turn.completed"}))
-    """).strip()
-    executable.write_text(f"#!{sys.executable}\n{script}\n", encoding="utf-8")
-    executable.chmod(0o700)
+    """)
     monkeypatch.setenv("HTTPS_PROXY", "https://example.invalid")
     monkeypatch.setenv("CODEX_OSS_BASE_URL", "https://example.invalid/v1")
     monkeypatch.setenv("CODEX_OSS_PORT", "9999")
@@ -166,6 +169,85 @@ def test_cloud_alias_is_rejected(codex, monkeypatch):
         codex.generate(PRIVATE_SOURCE, RESPONSE_SCHEMA)
     assert caught.value.category == "cloud_model"
     assert not codex.run_root.exists()
+
+
+def test_codex_catalog_and_cloud_turn_use_the_cli(tmp_path, monkeypatch):
+    executable = tmp_path / "codex"
+    auth_home = tmp_path / "existing-auth"
+    auth_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(auth_home))
+    monkeypatch.setenv("OPENAI_API_KEY", "ambient-key-should-not-be-forwarded")
+    _write_cli(executable, """
+        import json
+        import os
+        from pathlib import Path
+        import sys
+
+        arguments = sys.argv[1:]
+        if arguments == ["debug", "models", "--bundled"]:
+            assert os.environ["CODEX_HOME"] == str(Path.cwd())
+            print(json.dumps({"models": [
+                {
+                    "slug": "test-cloud",
+                    "visibility": "list",
+                    "default_reasoning_level": "medium",
+                    "supported_reasoning_levels": [{"effort": "medium"}, {"effort": "ultra"}],
+                },
+                {"slug": "hidden-model", "visibility": "hide"},
+            ]}))
+            sys.exit()
+
+        assert arguments[0] == "exec"
+        assert "--oss" not in arguments and "--local-provider" not in arguments
+        assert "--ignore-user-config" in arguments and "--ephemeral" in arguments
+        assert arguments[arguments.index("--model") + 1] == "test-cloud"
+        assert 'model_reasoning_effort="medium"' in arguments
+        assert Path(os.environ["CODEX_HOME"]).name == "existing-auth"
+        assert os.environ["HOME"] == str(Path.cwd())
+        assert "CODEX_OSS_BASE_URL" not in os.environ and "OPENAI_API_KEY" not in os.environ
+        assert "private repository contents" in sys.stdin.read()
+        result_path = arguments[arguments.index("--output-last-message") + 1]
+        Path(result_path).write_text('{"answer":"DeepWiki"}')
+        print(json.dumps({"type": "turn.completed"}))
+    """)
+    run_root = tmp_path / "runs"
+    provider = CodexProvider(str(executable), "test-cloud", run_root, provider="codex", effort="medium")
+    assert provider.available_models() == [
+        {"name": "test-cloud", "efforts": ["default", "medium"], "default_effort": "medium"},
+    ]
+    assert provider.generate(PRIVATE_SOURCE, RESPONSE_SCHEMA) == {"answer": "DeepWiki"}
+    assert list(run_root.iterdir()) == []
+
+
+def test_ollama_model_options_reflect_reported_thinking_controls(codex, monkeypatch):
+    model_details = {
+        "binary:latest": {"thinking": {"values": [False, True], "default": True}},
+        "levels:latest": {"thinking": {"values": ["low", "high"], "default": "low"}},
+        "unreported:latest": {},
+        "remote:latest": {"remote_model": "remote-model"},
+    }
+
+    def model_info(_method, path, data=None):
+        if path == "/api/tags":
+            return {"models": [{"name": name} for name in model_details]}
+        return model_details[data["model"]]
+
+    monkeypatch.setattr(providers, "_ollama_json", model_info)
+    assert codex.available_models() == [
+        {"name": "binary:latest", "efforts": ["default", "none", "on"], "default_effort": "on"},
+        {"name": "levels:latest", "efforts": ["default", "low", "high"], "default_effort": "low"},
+        {"name": "unreported:latest", "efforts": ["default"]},
+    ]
+
+
+@pytest.mark.parametrize(("provider", "category"), [("", "provider_selection"), ("codex", "offline_provider")])
+def test_unset_provider_or_offline_cloud_fails_before_running_cli(tmp_path, monkeypatch, provider, category):
+    monkeypatch.setenv("DEEPWIKI_MACOS_LOOPBACK", "1")
+    settings = CodexProvider("/missing/cli", "", tmp_path, provider=provider)
+    for call in (settings.available_models, settings.probe, lambda: settings.generate("synthetic", RESPONSE_SCHEMA)):
+        with pytest.raises(ProviderError) as caught:
+            call()
+        assert caught.value.category == category
 
 
 def test_timeout_stops_a_stalled_cli(codex, monkeypatch):

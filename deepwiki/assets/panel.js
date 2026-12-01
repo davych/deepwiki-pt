@@ -4,10 +4,21 @@ const phases = {
   scan: "冻结源码",
   graph: "构建代码图",
   planning: "规划 Wiki",
-  writing: "编写 Wiki",
+  writing: "撰写 Wiki 页面",
   publishing: "发布快照",
 };
 const skipReasons = { rule: "扫描规则", size: "超过大小限制", read_error: "读取错误", encoding: "文本编码" };
+const modelPurposes = {
+  planning: "模型根据项目结构和源码片段决定 Wiki 要写哪些主题，以及每篇页面要参考哪些文件。",
+  writing: "模型根据选定的源码片段逐篇生成正文，解释实现和执行流程，并标出对应的源码引用。",
+};
+const providerNotes = {
+  codex: "此步骤会把选中的源码片段发送给 Codex 云端模型。",
+  ollama: "此步骤通过 Ollama 在本机处理选中的源码片段。",
+};
+const effortLabels = {
+  none: "关闭", off: "关闭", on: "开启", minimal: "极低", low: "低", medium: "中", high: "高", xhigh: "很高", max: "最高",
+};
 let panel;
 let navPages;
 let currentRoute = 0;
@@ -179,7 +190,7 @@ function renderIndex() {
       [link("查看同步记录", urlFor({ view: "sync" }), "button")]));
     return;
   }
-  view.append(empty("还没有 Wiki", "在本机设置中选择 Ollama 模型，然后同步项目以生成 Wiki 和源码索引。",
+  view.append(empty("还没有 Wiki", "在本机设置中为规划和撰写选择模型，然后同步项目以生成 Wiki 和源码索引。",
     [link("打开本机设置", urlFor({ view: "settings" }), "button")]));
 }
 
@@ -336,55 +347,184 @@ function renderSync() {
   view.append(table);
 }
 
+function setSettingsFeedback(status, message, state = "") {
+  status.textContent = message;
+  status.dataset.state = state;
+}
+
+function mountModelSettings(task, profile, loadModels, current) {
+  const section = element("model-settings-template").content.firstElementChild.cloneNode(true);
+  const heading = section.querySelector("h2");
+  heading.id = task + "-settings";
+  heading.textContent = phases[task];
+  section.setAttribute("aria-labelledby", heading.id);
+  section.querySelector(".model-purpose").textContent = modelPurposes[task];
+
+  function field(name) {
+    const select = section.querySelector(`[data-field="${name}"]`);
+    select.id = task + "-" + name;
+    select.parentElement.querySelector("label").htmlFor = select.id;
+    return select;
+  }
+
+  const provider = field("provider");
+  const model = field("model");
+  const effort = field("effort");
+  const providerNote = section.querySelector("[data-provider-note]");
+  const modelNote = section.querySelector("[data-model-note]");
+  const retry = section.querySelector(".model-retry");
+  const feedback = section.querySelector(".settings-feedback");
+  providerNote.id = task + "-provider-note";
+  modelNote.id = task + "-model-note";
+  provider.setAttribute("aria-describedby", providerNote.id);
+  model.setAttribute("aria-describedby", modelNote.id);
+  provider.value = profile.provider;
+  let models = [];
+  let modelRequest = 0;
+
+  function setEfforts(preferred = "default") {
+    const selected = models.find((entry) => entry.name === model.value);
+    const efforts = new Set(["default", ...(selected?.efforts || [])]);
+    if (!selected && preferred) efforts.add(preferred);
+    const defaultLabel = effortLabels[selected?.default_effort];
+    effort.replaceChildren(...Array.from(efforts, (value) => {
+      if (value === "default") return new Option(defaultLabel ? `默认（${defaultLabel}）` : "默认", value);
+      return new Option(effortLabels[value] || value, value);
+    }));
+    effort.value = efforts.has(preferred) ? preferred : "default";
+    effort.parentElement.hidden = !model.value;
+    effort.disabled = efforts.size === 1;
+  }
+
+  function setModels(selected, placeholder, preferredEffort) {
+    const options = models.map(({ name }) => new Option(name, name));
+    if (selected && !models.some(({ name }) => name === selected)) {
+      options.unshift(new Option(selected + "（已保存）", selected));
+    }
+    model.replaceChildren(new Option(placeholder, ""), ...options);
+    model.value = selected;
+    model.disabled = !options.length;
+    setEfforts(preferredEffort);
+  }
+
+  async function discoverModels(selected = model.value, preferredEffort = effort.value, refresh = false) {
+    const providerName = provider.value;
+    const requestId = ++modelRequest;
+    models = [];
+    model.parentElement.hidden = !providerName;
+    modelNote.parentElement.hidden = !providerName;
+    providerNote.hidden = !providerName;
+    providerNote.textContent = providerNotes[providerName] || "";
+    retry.hidden = true;
+    setModels(selected, "正在读取模型…", preferredEffort);
+    if (!providerName) return;
+    model.disabled = effort.disabled = true;
+
+    modelNote.textContent = "正在读取模型列表…";
+    const discovery = await loadModels(providerName, refresh);
+    if (!current() || requestId !== modelRequest) return;
+    models = discovery.models || [];
+    const emptyMessage = providerName === "ollama" ? "未发现已安装的本地模型。" : "未发现可用的 Codex 模型。";
+    modelNote.textContent = discovery.models_error || (models.length ? "" : emptyMessage);
+    retry.hidden = !modelNote.textContent;
+    modelNote.parentElement.hidden = !modelNote.textContent;
+    setModels(selected, models.length ? "选择模型" : "暂无可用模型", preferredEffort);
+  }
+
+  provider.addEventListener("change", () => { void discoverModels("", "default"); });
+  model.addEventListener("change", () => { setEfforts(); });
+  retry.addEventListener("click", () => { void discoverModels(model.value, effort.value, true); });
+  element("model-settings").append(section);
+  void discoverModels(profile.model, profile.effort);
+  return {
+    task,
+    feedback,
+    read: () => ({ provider: provider.value, model: model.value, effort: effort.value || "default" }),
+    discoverModels,
+  };
+}
+
 async function renderSettings(current) {
-  title("本机设置", "这些设置供本机上的所有 DeepWiki 项目使用。");
+  title("本机设置", "为 Wiki 生成的各个步骤选择模型。设置适用于本机上的所有 DeepWiki 项目。");
   const settings = await request("/api/settings");
   if (!current()) return;
   view.append(element("settings-template").content.cloneNode(true));
   const form = element("settings-form");
+  const fields = element("settings-fields");
   const codexPath = element("codex-path");
-  const model = element("model");
-  codexPath.value = settings.codex_path;
-  model.value = settings.model;
-  const status = element("provider-status");
-  const save = form.querySelector("button");
+  const cliNote = element("codex-discovery");
+  const status = element("settings-status");
+  const save = element("save-settings");
+  const modelCatalogs = new Map();
+  let savedPath = settings.codex_path || "";
+  codexPath.value = savedPath;
 
-  async function discover() {
+  function loadModels(provider, refresh) {
+    if (refresh || !modelCatalogs.has(provider)) {
+      const catalog = get("/api/provider", { provider }).catch((error) => ({ models_error: error.message }));
+      modelCatalogs.set(provider, catalog);
+    }
+    return modelCatalogs.get(provider);
+  }
+
+  const tasks = Object.keys(modelPurposes).map((task) => mountModelSettings(task, settings[task], loadModels, current));
+
+  async function discoverCli() {
+    cliNote.textContent = "正在查找 Codex CLI…";
     try {
       const discovery = await request("/api/provider");
-      if (!current()) return;
-      element("codex-discovery").textContent = discovery.cli
+      if (current()) cliNote.textContent = discovery.cli
         ? discovery.cli.version + " · " + discovery.cli.codex_path : discovery.cli_error;
-      const models = discovery.models || [];
-      element("local-models").replaceChildren(...models.map((name) => new Option(name, name)));
-      element("model-discovery").textContent = discovery.models_error
-        || (models.length ? "已安装 " + models.length + " 个本地模型。" : "未发现已安装的本地模型。");
-      if (models.length === 1 && !model.value) model.value = models[0];
     } catch (error) {
-      if (!current()) return;
-      element("codex-discovery").textContent = error.message;
-      element("model-discovery").textContent = error.message;
+      if (current()) cliNote.textContent = error.message;
     }
   }
 
+  form.addEventListener("input", () => {
+    setSettingsFeedback(status, "");
+    for (const { feedback } of tasks) setSettingsFeedback(feedback, "");
+  });
+
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    save.disabled = true;
-    status.className = "";
-    status.textContent = "正在检测本机推理…";
+    if (save.disabled) return;
+    const path = codexPath.value.trim();
+    const profiles = Object.fromEntries(tasks.map(({ task, read }) => [task, read()]));
+    save.disabled = fields.disabled = true;
+    setSettingsFeedback(status, "正在保存设置…");
     try {
-      await request("/api/settings", "PUT", { codex_path: codexPath.value.trim(), model: model.value.trim() });
-      void discover();
-      const result = await request("/api/provider/probe", "POST");
-      status.textContent = result.available ? "本机推理可用" : "本机推理尚未就绪";
+      await request("/api/settings", "PUT", { codex_path: path, ...profiles });
+      if (!current()) return;
+      setSettingsFeedback(status, "设置已保存。", "ready");
+      if (path !== savedPath) {
+        savedPath = path;
+        modelCatalogs.clear();
+        void discoverCli();
+        for (const step of tasks) void step.discoverModels();
+      }
+      for (const { task, feedback } of tasks) {
+        const profile = profiles[task];
+        let message = profile.provider ? "请选择模型。" : "请选择模型提供方。";
+        if (profile.model) message = "等待检测…";
+        setSettingsFeedback(feedback, message);
+      }
+      for (const { task, feedback } of tasks) {
+        if (!current() || !profiles[task].model) continue;
+        setSettingsFeedback(feedback, "正在检测推理…");
+        try {
+          const result = await request("/api/provider/probe", "POST", { task });
+          setSettingsFeedback(feedback, result.available ? "推理可用。" : "推理尚未就绪。", result.available ? "ready" : "error");
+        } catch (error) {
+          setSettingsFeedback(feedback, error.message, "error");
+        }
+      }
     } catch (error) {
-      status.className = "error";
-      status.textContent = error.message;
+      setSettingsFeedback(status, error.message, "error");
     } finally {
-      save.disabled = false;
+      save.disabled = fields.disabled = false;
     }
   });
-  void discover();
+  void discoverCli();
 }
 
 async function renderRoute() {

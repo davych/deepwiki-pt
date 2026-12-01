@@ -4,7 +4,7 @@
 
 ## 安装和使用
 
-需要 macOS 或 Linux、Python 3.11 以上及带 FTS5 trigram 的 SQLite。本机需预先安装 Codex CLI、Ollama 和支持结构化输出的生成模型。已用 Codex CLI `0.172.0` 和 `qwen3.5:9b-q4_K_M` 验证结构化推理。
+需要 macOS 或 Linux、Python 3.11 以上、带 FTS5 trigram 的 SQLite 和 Codex CLI。选择 **Codex** 时使用现有的 Codex CLI 登录，生成任务中的源码片段会随请求发往云端。选择 **Ollama** 时需要启动本机的 Ollama 服务并安装支持结构化输出的模型。已用 Codex CLI `0.172.0` 和 Ollama 模型 `qwen3.5:9b-q4_K_M` 验证本地结构化推理。
 
 ### 通过 npx 从 GitHub 启动
 
@@ -26,7 +26,7 @@ python3.11 -m venv .venv
 
 在项目目录运行 `deepwiki init` 可以省略 `--project`。首次运行会写入 `.deepwiki.toml` 并打开面板。再次运行会保留配置并打开原面板。可用 `deepwiki serve --project /path/to/project` 在前台启动，使用 `--no-browser` 跳过打开浏览器。
 
-在 **本机设置** 里选择 Ollama 模型并点 **保存并检测**。面板会展示找到的 Codex 路径和版本。若通过 PATH 找不到 Codex，可填入绝对路径。检测成功后点击 **Sync**，在 **同步记录** 查看发布结果和跳过原因。同步失败时仍可打开旧 Wiki 和快照里的源码。
+在 **本机设置** 中为 **规划 Wiki** 和 **撰写 Wiki 页面** 分别选择 Provider、模型及该模型支持的推理强度，再点 **保存并检测**。规划阶段决定页面主题、问题和参考文件。撰写阶段根据规划及源码证据生成正文和引用。面板会展示找到的 Codex 路径和版本。若通过 PATH 找不到 Codex，可填入绝对路径。检测成功后点击 **Sync**，在 **同步记录** 查看发布结果和跳过原因。同步失败时仍可打开旧 Wiki 和快照里的源码。
 
 `.deepwiki.toml` 可随项目分发。维护者可填写主要入口、模块与需要讲清楚的跨模块流程。
 
@@ -58,7 +58,7 @@ entry_files = ["src/main.ts"]
 
 ## 仅回环网络运行
 
-先安装应用依赖和模型权重。macOS 可用 DeepWiki 的 `offline` 启动器给命令及其子进程施加仅回环的出网策略。用不同终端启动 Ollama 和项目面板。启动前，确保 `127.0.0.1:11434` 未被另一个 Ollama 进程占用。
+先安装应用依赖和模型权重，在 **本机设置** 中将两个阶段的 Provider 都设为 **Ollama**。macOS 可用 DeepWiki 的 `offline` 启动器给命令及其子进程施加仅回环的出网策略。用不同终端启动 Ollama 和项目面板。启动前，确保 `127.0.0.1:11434` 未被另一个 Ollama 进程占用。
 
 ```sh
 deepwiki offline -- env OLLAMA_CONTEXT_LENGTH=16384 ollama serve
