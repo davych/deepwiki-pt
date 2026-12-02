@@ -22,9 +22,11 @@ from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 
 from .build import BUILD_ID
+from .embedding import OllamaEmbedder, discover_embedder
 from .migration import open_project_store
 from .project import CONFIG_NAME, LLM_PROVIDERS, LLMSettings, MachineSettings, Project
 from .provider import CodexProvider, ProviderError
+from .semantic import SemanticIndex
 from .storage import Store
 from .sync import Sync
 
@@ -68,7 +70,7 @@ async def _read_settings(request: Request) -> dict:
     return data
 
 
-def _make_mcp(project: Project, store: Store) -> FastMCP:
+def _make_mcp(project: Project, store: Store, semantic: SemanticIndex) -> FastMCP:
     mcp = FastMCP(
         "DeepWiki",
         instructions=("List pages to get the published snapshot ID. Use that ID to read pages and search the entire "
@@ -102,11 +104,11 @@ def _make_mcp(project: Project, store: Store) -> FastMCP:
 
     @mcp.tool()
     def search_code(snapshot_id: str, query: str) -> dict[str, object]:
-        """Find path, symbol or literal text matches across all files in the specified published snapshot."""
+        """Find a path, exact symbol, or description of a behavior and return original source with line ranges."""
         if not query.strip() or len(query) > 300:
             raise ToolError("请输入 1–300 个字符作为查询。")
         try:
-            matches = store.search_code(snapshot_id, query.strip())
+            matches = semantic.search_code(snapshot_id, query)
         except LookupError:
             raise ToolError("未找到指定的快照。") from None
         except ValueError:
@@ -157,10 +159,12 @@ class LocalRequests:
 def create_app(
     project: Project, provider_factory=None, *,
     shutdown_token: str | None = None, on_shutdown: Callable[[], Awaitable[None] | None] | None = None,
+    embedding_resolver: Callable[[str | None], OllamaEmbedder | None] = discover_embedder,
 ) -> Starlette:
     store = open_project_store(project)
-    sync = Sync(project, store, provider_factory=provider_factory)
-    mcp = _make_mcp(project, store)
+    semantic = SemanticIndex(store, embedding_resolver)
+    sync = Sync(project, store, provider_factory=provider_factory, semantic=semantic)
+    mcp = _make_mcp(project, store, semantic)
     mcp_app = mcp.streamable_http_app()
     probe_lock = Lock()
     shutdown_authorization = f"Bearer {shutdown_token}".encode() if shutdown_token else None
@@ -204,6 +208,7 @@ def create_app(
 
     def state(_request: Request) -> JSONResponse:
         enabled = store.mcp_enabled()
+        sync_status = sync.status()
         publication = store.published()
         snapshot_id = publication["snapshot_id"] if publication else None
         return JSONResponse({
@@ -215,7 +220,7 @@ def create_app(
             },
             "publication": publication,
             "pages": store.list_pages(snapshot_id)["pages"] if snapshot_id else [],
-            "sync": sync.status(),
+            "sync": sync_status,
             "mcp": {"enabled": enabled, "url": f"{project.url}/mcp" if enabled else None},
         })
 
@@ -242,8 +247,8 @@ def create_app(
                                               _parameter(request, "path", 4096)))
 
     def search(request: Request) -> JSONResponse:
-        return JSONResponse(store.search_code(_parameter(request, "snapshot_id", 120),
-                                              _parameter(request, "query", 300)))
+        return JSONResponse(semantic.search_code(_parameter(request, "snapshot_id", 120),
+                                                 _parameter(request, "query", 300)))
 
     async def set_mcp(request: Request) -> JSONResponse:
         data = await _read_settings(request)

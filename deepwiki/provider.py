@@ -314,9 +314,9 @@ def _ollama_model_option(name: str, details: dict) -> dict:
     return option
 
 
-def _ollama_json(method: str, path: str, data: dict | None = None) -> dict:
+def _ollama_json(method: str, path: str, data: dict | None = None, *, timeout: float = OLLAMA_HTTP_TIMEOUT) -> dict:
     # A fixed connection avoids system proxy settings and HTTP redirects.
-    connection = http.client.HTTPConnection(OLLAMA_HOST, OLLAMA_PORT, timeout=OLLAMA_HTTP_TIMEOUT)
+    connection = http.client.HTTPConnection(OLLAMA_HOST, OLLAMA_PORT, timeout=timeout)
     body = json.dumps(data) if data is not None else None
     try:
         connection.request(method, path, body=body, headers={"Content-Type": "application/json"})

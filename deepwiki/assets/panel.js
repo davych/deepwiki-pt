@@ -2,6 +2,7 @@ const element = (id) => document.getElementById(id);
 const view = element("view");
 const phases = {
   scan: "冻结源码",
+  embedding: "构建语义索引",
   graph: "构建代码图",
   planning: "规划 Wiki",
   writing: "撰写 Wiki 页面",

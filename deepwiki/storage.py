@@ -266,13 +266,16 @@ class Store:
         with self._connection() as connection:
             _require_snapshot(connection, snapshot_id)
             exact_symbols = connection.execute(
-                """SELECT s.path, c.data, sy.line FROM symbols sy JOIN sources s ON s.id = sy.source_id
-                   JOIN contents c ON c.hash = s.content_hash
-                   WHERE s.snapshot_id = ? AND sy.name = ? ORDER BY s.path, sy.line LIMIT ?""",
-                (snapshot_id, query, limit),
-            )
-            for row in exact_symbols:
-                lines = _source_text(row["data"]).split("\n")
+                """SELECT s.path, s.content_hash, sy.line FROM symbols sy JOIN sources s ON s.id = sy.source_id
+                   WHERE s.snapshot_id = ? AND sy.name = ? ORDER BY s.path, sy.line""", (snapshot_id, query),
+            ).fetchall()
+            if len(exact_symbols) > 1:
+                paths = {row["path"] for row in connection.execute("SELECT path FROM sources WHERE snapshot_id = ?", (snapshot_id,))}
+                mirrors = generated_mirrors(paths)
+                exact_symbols.sort(key=lambda row: row["path"] in mirrors)
+            for row in exact_symbols[:limit]:
+                data = connection.execute("SELECT data FROM contents WHERE hash = ?", (row["content_hash"],)).fetchone()
+                lines = _source_text(data["data"]).split("\n")
                 if row["line"] <= len(lines):
                     results.append(_snippet(snapshot_id, row["path"], lines, row["line"], folded_query))
                     seen.add((row["path"], row["line"]))
@@ -351,6 +354,23 @@ def _require_snapshot(connection: sqlite3.Connection, snapshot_id: str) -> None:
         "SELECT 1 FROM snapshots WHERE snapshot_id = ? AND published_at IS NOT NULL", (snapshot_id,),
     ).fetchone() is None:
         raise LookupError("快照不存在。")
+
+
+def generated_mirrors(paths: set[str]) -> set[str]:
+    """Recognize compiler mirrors when a declaration and typed implementation both exist."""
+    generated = set()
+    for path in paths:
+        for suffix, declaration, typed in (
+            (".js", ".d.ts", (".ts", ".tsx")),
+            (".mjs", ".d.mts", (".mts",)),
+            (".cjs", ".d.cts", (".cts",)),
+        ):
+            if not path.endswith(suffix):
+                continue
+            stem = path.removesuffix(suffix)
+            if stem + declaration in paths and any(stem + extension in paths for extension in typed):
+                generated.update((path, stem + declaration))
+    return generated
 
 
 def _search_candidates(connection: sqlite3.Connection, snapshot_id: str, folded_query: str) -> Iterator[sqlite3.Row]:

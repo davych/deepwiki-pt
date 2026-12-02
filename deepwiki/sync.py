@@ -1,14 +1,16 @@
 import logging
 import sqlite3
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from threading import Event, Lock, Thread
 from uuid import uuid4
 
 from .project import MachineSettings, Project, ProjectError
 from .provider import CodexProvider, ProviderError
 from .scan import ScanError, capture_project
+from .semantic import SemanticIndex
 from .storage import StorageError, Store
-from .wiki import WikiError, WikiProvider, build_wiki
+from .wiki import SemanticEvidence, WikiError, WikiProvider, build_wiki
 
 
 logger = logging.getLogger(__name__)
@@ -28,10 +30,13 @@ class SyncStatus:
 
 
 class Sync:
-    def __init__(self, project: Project, store: Store, provider_factory=None) -> None:
+    def __init__(
+        self, project: Project, store: Store, provider_factory=None, *, semantic: SemanticIndex | None = None,
+    ) -> None:
         self.project = project
         self.store = store
         self._provider_factory = provider_factory or CodexProvider
+        self._semantic = semantic
         self._lock = Lock()
         self._status = SyncStatus()
         self._thread: Thread | None = None
@@ -97,10 +102,17 @@ class Sync:
             self.store.stage(snapshot_id, capture.files, capture.skipped, cancel)
             try:
                 settings = MachineSettings.load(self.project.data_root)
+                evidence = self._index_evidence(snapshot_id, cancel)
                 wiki = build_wiki(
                     capture.files, config, self._make_provider(settings, "planning"), self._progress, cancel,
                     writing_provider=self._make_provider(settings, "writing"),
+                    semantic_evidence=evidence,
                 )
+                if self._semantic and evidence:
+                    try:
+                        self._semantic.index_wiki(snapshot_id, wiki.pages, cancel)
+                    except sqlite3.Error:
+                        logger.warning("Wiki citations could not be indexed for snapshot %s", snapshot_id)
                 with self._lock:
                     if cancel.is_set():
                         raise ScanError("同步已取消。", "cancelled")
@@ -116,6 +128,16 @@ class Sync:
         else:
             with self._lock:
                 self._status = replace(self._status, state="succeeded", completed=1, total=1)
+
+    def _index_evidence(self, snapshot_id: str, cancel: Event) -> SemanticEvidence | None:
+        if self._semantic is None:
+            return None
+        try:
+            if self._semantic.build(snapshot_id, cancel, self._progress):
+                return partial(self._semantic.wiki_evidence, snapshot_id)
+        except sqlite3.Error:
+            logger.warning("Semantic index could not be stored for snapshot %s", snapshot_id)
+        return None
 
     def _fail(self, snapshot_id: str, category: str, message: str) -> None:
         with self._lock:

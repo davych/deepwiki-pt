@@ -119,7 +119,7 @@ def test_sync_markdown_search_and_mcp_share_a_published_snapshot(tmp_path):
     assert config.read_bytes() == configured
 
     model = TestModel()
-    app = create_app(project, provider_factory=lambda *_, **__: model)
+    app = create_app(project, provider_factory=lambda *_, **__: model, embedding_resolver=lambda _: None)
     with TestClient(app, base_url=project.url) as client:
         assert "DeepWiki" in client.get("/").text
         initial_state = client.get("/api/state").json()

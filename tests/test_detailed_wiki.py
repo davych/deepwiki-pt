@@ -107,6 +107,105 @@ def test_detailed_writer_retries_thin_or_invalid_draft(topics, defect):
     assert len(build.pages[-1]["sections"]) == 3
 
 
+@pytest.fixture
+def semantic_sources(monkeypatch):
+    request_path = SCOPE[1]
+    sources = {
+        **SOURCES,
+        request_path: SOURCES[request_path] + (
+            "export const submittedStatus = 'QUEUED';\n"
+            "export const failureStatus = 'ERROR';\n"
+            "export const shownStatus = 'VISIBLE';\n"
+        ) + ("x" * 300 + "\n") * 9,
+        "src/unrelated/request.ts": "export const otherStatus = 'IGNORED';\n",
+    }
+
+    def span(path, start, end):
+        lines = sources[path].split("\n")[start - 1:end]
+        return path, start, end, "\n".join(f"{index} | {line}" for index, line in enumerate(lines, start))
+
+    primary = [span(path, 1, 2 if path == request_path else 1) for path in SCOPE]
+    monkeypatch.setattr(wiki, "select_evidence", lambda *args, **kwargs: primary)
+    return sources, span, primary
+
+
+def test_semantic_evidence_is_batched_after_labels_and_appends_only_scoped_frozen_spans(topics, semantic_sources):
+    sources, span, primary = semantic_sources
+    request_path = SCOPE[1]
+    unrelated = "src/unrelated/request.ts"
+    events = []
+    accepted = [span(request_path, 3, 3), span(request_path, 4, 4)]
+    stop = Event()
+
+    def plan(request):
+        events.append("plan")
+        return _labels(request)
+
+    def retrieve(questions, scopes, cancel):
+        events.append("semantic")
+        assert cancel is stop
+        assert questions == [f"Labeled {topic.title}\nWhich code implements this topic?" for topic in topics]
+        assert scopes == [set(SCOPE)] * len(topics)
+        return [[], [], [
+            span(unrelated, 1, 1), span(request_path, 2, 3), (request_path, 5, 5, "5 | invented"),
+            span(request_path, 6, 14), *accepted, span(request_path, 5, 5),
+        ]]
+
+    def write(request):
+        events.append("write")
+        actual = [(item["path"], item["start_line"], item["end_line"], item["text"]) for item in request["evidence"]]
+        expected = primary + accepted if request["page"]["page_id"] == "save-record" else primary
+        assert actual == expected
+        return _draft(request)
+
+    build = build_wiki(
+        sources, CONFIG, DetailedProvider(plan=plan, write=write), lambda *_: None, stop, semantic_evidence=retrieve,
+    )
+
+    assert events == ["plan", "plan", "semantic", "write", "write", "write"]
+    assert build.pages[-1]["sections"][1]["evidence"] == [{"path": request_path, "start_line": 4, "end_line": 4}]
+
+
+@pytest.mark.parametrize("result", ["no matches", "unavailable", "compact retry"])
+def test_semantic_evidence_falls_back_to_primary(topics, semantic_sources, result):
+    sources, span, primary = semantic_sources
+    supplement = span(SCOPE[1], 3, 3)
+    feature_attempts = []
+
+    def retrieve(questions, scopes, stop):
+        if result == "unavailable":
+            raise TimeoutError("Search unavailable")
+        return [[], [], [supplement] if result == "compact retry" else []]
+
+    def write(request):
+        if request["page"]["page_id"] == "save-record":
+            feature_attempts.append([item["text"] for item in request["evidence"]])
+            if result == "compact retry" and len(feature_attempts) == 1:
+                raise ProviderError("context_exceeded", "Retry with compact source evidence")
+        return _draft(request)
+
+    build = build_wiki(sources, CONFIG, DetailedProvider(write=write), lambda *_: None, Event(), semantic_evidence=retrieve)
+
+    primary_texts = [entry[3] for entry in primary]
+    expected = [primary_texts + [supplement[3]], primary_texts] if result == "compact retry" else [primary_texts]
+    assert feature_attempts == expected
+    assert len(build.pages) == len(topics)
+
+
+def test_cancelled_semantic_lookup_does_not_start_article_writing(topics):
+    def retrieve(questions, scopes, cancel):
+        cancel.set()
+        return [[] for _ in questions]
+
+    def write(request):
+        pytest.fail("Cancelled semantic lookup dispatched an article writer")
+
+    with pytest.raises(WikiError) as error:
+        build_wiki(SOURCES, CONFIG, DetailedProvider(write=write), lambda *_: None, Event(), semantic_evidence=retrieve)
+
+    assert error.value.category == "cancelled"
+
+
 def test_feature_evidence_follows_workspace_exports_to_implementation():
     entry = "packages/portal/src/pages/talk/Records.tsx"
     barrel = "packages/request/src/index.ts"

@@ -48,6 +48,8 @@ entry_files = ["src/main.ts"]
 
 项目根目录下的 `deepwiki.sqlite3` 保存已发布 Wiki 和源码快照。相同内容的源码只压缩存储一份，搜索支持文件名、符号和快照全文。首次启动新版时，DeepWiki 会将旧目录中的已发布快照迁移到根目录，并保留原数据库作备份。**同步记录**会显示项目配置和数据库的完整路径。
 
+本机 Ollama 装有 embedding 模型时，**Sync** 会为冻结的源码建立语义索引，同一模型和未变文件的向量可直接复用。可用 `DEEPWIKI_EMBEDDING_MODEL` 选择已安装的模型。搜索优先返回精确匹配，并结合代码片段和已发布 Wiki 的流程引用理解自然语言查询，最终返回对应快照的源码和行号。写 Wiki 时，也可以在主题范围内从源码索引找到少量补充证据。向量生成只请求本机 Ollama，模型或索引不可用时仍可按路径、符号和文本搜索，同步也继续使用已有的源码取证逻辑。
+
 面板端口、日志和本机模型设置默认位于 macOS 的 `~/Library/Application Support/DeepWiki` 或 Linux 的 `$XDG_DATA_HOME/deepwiki`，Linux 无 XDG 配置时用 `~/.local/share/deepwiki`。可用 `DEEPWIKI_DATA_DIR` 指定这些本机数据的位置。
 
 ## MCP
@@ -58,7 +60,7 @@ entry_files = ["src/main.ts"]
 | --- | --- |
 | `list_wiki_pages()` | 当前快照 ID、页面标题和摘要 |
 | `read_wiki_page(snapshot_id, page_id)` | 内容、关联页面及可打开的快照源码引用 |
-| `search_code(snapshot_id, query)` | 全部已收录文件中与路径、符号或文本匹配的片段 |
+| `search_code(snapshot_id, query)` | 与路径、符号或文本匹配的片段，以及语义索引可用时相关的原文和行号 |
 
 使用同一个 `snapshot_id` 查页面和源码，能在下一次发布期间继续读取原来的证据。关闭 MCP 后，该项目的端点返回 404。
 
