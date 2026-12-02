@@ -204,10 +204,18 @@ class Store:
                     return {"snapshot_id": None, "pages": []}
             _require_snapshot(connection, snapshot_id)
             pages = connection.execute(
-                "SELECT page_id, title, summary FROM wiki_pages WHERE snapshot_id = ? ORDER BY position",
+                """SELECT page_id, title, summary, json_extract(page, '$.group_id') AS group_id,
+                          json_extract(page, '$.group_title') AS group_title
+                   FROM wiki_pages WHERE snapshot_id = ? ORDER BY position""",
                 (snapshot_id,),
             ).fetchall()
-        return {"snapshot_id": snapshot_id, "pages": [dict(page) for page in pages]}
+        entries = []
+        for page in pages:
+            entry = dict(page)
+            if not entry["group_id"] or not entry["group_title"]:
+                del entry["group_id"], entry["group_title"]
+            entries.append(entry)
+        return {"snapshot_id": snapshot_id, "pages": entries}
 
     def read_page(self, snapshot_id: str, page_id: str) -> dict:
         with self._connection() as connection:

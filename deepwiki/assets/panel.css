@@ -61,6 +61,12 @@ code, pre { font-family: var(--mono); }
 .wiki-navigation { min-height: 0; overflow: auto; border-top: 1px solid var(--line); padding-top: 15px; }
 .section-label { color: var(--quiet); font-size: .78rem; font-weight: 630; margin: 0 10px 8px; }
 .wiki-link { display: block; color: var(--muted); text-decoration: none; padding: 6px 10px; border-radius: 5px; font-size: .9rem; overflow-wrap: anywhere; }
+.wiki-nav-group { margin-bottom: 16px; }
+.wiki-nav-group:last-child { margin-bottom: 0; }
+.wiki-nav-group h2 { font-size: .82rem; margin-bottom: 2px; }
+.wiki-nav-group .wiki-link { padding-left: 16px; }
+.wiki-group-link { display: block; padding: 4px 10px; color: var(--ink); text-decoration: none; overflow-wrap: anywhere; }
+.wiki-group-link:hover { color: var(--green); text-decoration: underline; }
 .mcp-panel { margin-top: auto; border-top: 1px solid var(--line); padding: 16px 8px 0; }
 .mcp-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .mcp-title h2 { font-size: .92rem; }
@@ -93,15 +99,31 @@ main { min-width: 0; width: 100%; max-width: 1150px; padding: 51px clamp(27px, 5
 .empty-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .page-list { border-top: 1px solid var(--line); }
 .page-item, .result-item { border-bottom: 1px solid var(--line); padding: 17px 0; }
-.page-item h2 { font-size: 1.05rem; }
+.page-item h2, .page-item h3 { font-size: 1.05rem; }
 .page-item a { text-decoration: none; }
 .page-item a:hover { text-decoration: underline; }
 .page-item p { margin-top: 4px; color: var(--muted); }
+.wiki-group-directory { display: flex; flex-wrap: wrap; gap: 6px 20px; margin: 0 0 32px; }
+.wiki-group-directory a { padding: 3px 0; font-size: .9rem; font-weight: 600; }
+.wiki-index-group + .wiki-index-group { margin-top: 32px; }
+.wiki-group-heading { margin-bottom: 10px; scroll-margin-top: 90px; overflow-wrap: anywhere; }
+.wiki-location { display: flex; flex-wrap: wrap; gap: 0 9px; margin-bottom: 10px; color: var(--quiet); font-size: .85rem; }
 .article { max-width: 77ch; }
+.article-sources { border-block: 1px solid var(--line); padding-block: 8px; margin-bottom: 26px; }
+.article-sources summary { cursor: pointer; color: var(--green); font-size: .9rem; font-weight: 600; }
+.article-sources ul { margin: 8px 0 4px; padding-left: 22px; }
+.article-sources li { font: .79rem/1.7 var(--mono); overflow-wrap: anywhere; }
+.article-flow { margin-bottom: 30px; }
+.article-flow ol { padding-left: 27px; margin: 8px 0 0; }
+.article-flow li { padding: 4px 0 4px 5px; overflow-wrap: anywhere; }
+.article-flow li::marker { color: var(--quiet); font: .85rem var(--mono); }
 .article-section { margin-bottom: 30px; }
 .article-section h2 { margin-bottom: 10px; }
 .markdown p + p, .markdown ul, .markdown ol, .markdown pre { margin: 10px 0; }
 .markdown pre, .result-item pre { overflow: auto; background: var(--sidebar); padding: 12px; border: 1px solid var(--line); border-radius: 5px; font-size: .82rem; line-height: 1.5; }
+.markdown table { display: block; max-width: 100%; overflow-x: auto; margin: 12px 0; border-collapse: collapse; }
+.markdown th, .markdown td { padding: 7px 10px; border: 1px solid var(--line); text-align: left; vertical-align: top; }
+.markdown th { background: var(--sidebar); }
 .evidence-list { display: flex; gap: 7px; flex-wrap: wrap; list-style: none; padding: 0; margin: 11px 0 0; }
 .evidence-list a { display: block; text-decoration: none; font: .76rem/1.5 var(--mono); padding: 4px 8px; background: var(--mint); border-radius: 4px; overflow-wrap: anywhere; }
 .evidence-list a:hover { text-decoration: underline; }
@@ -153,7 +175,7 @@ main { min-width: 0; width: 100%; max-width: 1150px; padding: 51px clamp(27px, 5
 @media (max-width: 760px) {
   .topbar { min-height: 58px; padding: 0 16px; gap: 10px; }
   .top-divider, .publication-indicator { display: none; }
-  .workspace { grid-template-columns: minmax(0, 1fr); min-height: calc(100vh - 58px); }
+  .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: max-content 1fr; min-height: calc(100vh - 58px); }
   .sidebar { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: 9px 16px 11px; gap: 8px; }
   .sidebar > nav:first-child { display: flex; flex-wrap: wrap; gap: 2px; }
   .nav-item { padding: 5px 7px; min-height: 34px; gap: 5px; font-size: .84rem; }

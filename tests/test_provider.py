@@ -132,6 +132,7 @@ def test_generated_output_does_not_leak_input_into_logs(codex, caplog, capsys):
         assert codex.generate(PRIVATE_SOURCE, RESPONSE_SCHEMA) == {"answer": "DeepWiki"}
     assert PRIVATE_SOURCE not in caplog.text + "".join(capsys.readouterr())
     assert "status=completed" in caplog.text
+    assert "provider=ollama timeout=300s turn_started=True turn_completed=True" in caplog.text
     assert list(codex.run_root.iterdir()) == []
 
 
@@ -250,11 +251,36 @@ def test_unset_provider_or_offline_cloud_fails_before_running_cli(tmp_path, monk
         assert caught.value.category == category
 
 
-def test_timeout_stops_a_stalled_cli(codex, monkeypatch):
-    monkeypatch.setattr(providers, "GENERATION_TIMEOUT", 0.1)
-    with pytest.raises(ProviderError) as caught:
-        codex.generate("synthetic stalled", RESPONSE_SCHEMA)
+@pytest.mark.parametrize(("provider", "effort", "expected_timeout"), [
+    ("codex", "default", 300),
+    ("codex", "high", 300),
+    ("codex", "xhigh", 600),
+    ("codex", "max", 600),
+    ("ollama", "max", 300),
+])
+def test_generation_timeout_depends_on_provider_and_effort(codex, monkeypatch, provider, effort, expected_timeout):
+    settings = CodexProvider(codex.codex_path, codex.model, codex.run_root, provider=provider, effort=effort)
+    monkeypatch.delenv("DEEPWIKI_MACOS_LOOPBACK", raising=False)
+    monkeypatch.setattr(settings, "_require_model", lambda _cancel: "test-model:latest")
+    budgets = []
+
+    def generate(_path, _model, _prompt, _schema, timeout, _cancel):
+        budgets.append(timeout)
+        return {"answer": "DeepWiki"}
+
+    monkeypatch.setattr(settings, "_generate", generate)
+    assert settings.generate("synthetic", RESPONSE_SCHEMA) == {"answer": "DeepWiki"}
+    assert settings.probe()["available"] is True
+    assert budgets == [expected_timeout, 90]
+
+
+def test_timeout_stops_a_stalled_cli(codex, monkeypatch, caplog):
+    monkeypatch.setattr(providers, "GENERATION_TIMEOUT", 0.3)
+    with caplog.at_level(logging.INFO, logger=providers.__name__):
+        with pytest.raises(ProviderError, match="0.3 秒") as caught:
+            codex.generate("synthetic stalled", RESPONSE_SCHEMA)
     assert caught.value.category == "timeout"
+    assert "status=timeout provider=ollama timeout=0.3s turn_started=True turn_completed=False" in caplog.text
     assert list(codex.run_root.iterdir()) == []
 
 

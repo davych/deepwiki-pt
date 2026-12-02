@@ -4,7 +4,7 @@ import posixpath
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import PurePosixPath
 
@@ -44,6 +44,7 @@ class SourceGraph:
     symbols: dict[str, list[tuple[str, int]]]
     anchors: dict[str, list[int]]
     events: dict[str, list[EventUse]]
+    named_imports: dict[tuple[str, str], set[str]] = field(default_factory=dict)
 
 
 def _walk(root: Node) -> Iterator[Node]:
@@ -75,6 +76,15 @@ def _static_import(node: Node) -> str | None:
                 source = child.child_by_field_name("source")
                 break
     return _string_literal(source)
+
+
+def _import_names(node: Node) -> set[str]:
+    if node.type != "import_statement":
+        return set()
+    return {
+        _node_text(name) for child in _walk(node) if child.type == "import_specifier"
+        and (name := child.child_by_field_name("name")) is not None
+    }
 
 
 def _resolve_import(
@@ -113,6 +123,7 @@ def analyze_sources(files: dict[str, str], check_cancel: Callable[[], None]) -> 
     symbols: dict[str, list[tuple[str, int]]] = {}
     anchors: dict[str, list[int]] = {}
     events: dict[str, list[EventUse]] = defaultdict(list)
+    named_imports: dict[tuple[str, str], set[str]] = defaultdict(set)
     packages = find_workspaces(files).values()
     names = Counter(workspace.name for workspace in packages)
     workspaces = {workspace.name: workspace for workspace in packages if names[workspace.name] == 1}
@@ -127,12 +138,12 @@ def analyze_sources(files: dict[str, str], check_cancel: Callable[[], None]) -> 
             continue
         parser = tsx if extension in (".tsx", ".jsx", ".js") else typescript
         root = parser.parse(source.encode("utf-8")).root_node
-        entries, declarations, event_lines = _analyze_file(root, path, resolve_import, imports, events, check_cancel)
+        entries, declarations, event_lines = _analyze_file(root, path, resolve_import, imports, named_imports, events, check_cancel)
         if entries:
             symbols[path] = sorted(entries, key=lambda entry: (entry[1], entry[0]))
         anchors[path] = list(dict.fromkeys(event_lines + declarations))
 
-    return SourceGraph(sorted(imports), symbols, anchors, dict(events))
+    return SourceGraph(sorted(imports), symbols, anchors, dict(events), dict(named_imports))
 
 
 def _analyze_file(
@@ -140,6 +151,7 @@ def _analyze_file(
     path: str,
     resolve_import: Callable[[str, str], str | None],
     imports: set[tuple[str, str]],
+    named_imports: dict[tuple[str, str], set[str]],
     events: dict[str, list[EventUse]],
     check_cancel: Callable[[], None],
 ) -> tuple[set[tuple[str, int]], list[int], list[int]]:
@@ -170,6 +182,9 @@ def _analyze_file(
                 target = resolve_import(path, specifier)
                 if target and target != path:
                     imports.add((path, target))
+                    names = _import_names(node)
+                    if names:
+                        named_imports[path, target].update(names)
 
     return symbols, core_declarations + declarations, event_lines
 

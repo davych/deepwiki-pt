@@ -11,7 +11,9 @@ from starlette.testclient import TestClient
 
 from deepwiki.build import BUILD_ID
 from deepwiki.project import Project
+from deepwiki.storage import Store
 from deepwiki.web import create_app
+from deepwiki.wiki import WikiBuild
 
 
 PANEL = {"X-DeepWiki-Request": "panel"}
@@ -169,6 +171,36 @@ def test_sync_markdown_search_and_mcp_share_a_published_snapshot(tmp_path):
     with TestClient(create_app(another), base_url=another.url) as client:
         assert client.get("/api/state").json()["publication"] is None
         assert client.get("/mcp").status_code == 404
+
+
+def test_wiki_navigation_keeps_groups_and_flat_snapshots(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    project = Project.open(root, initialize=True, data_root=tmp_path / "data")
+    store = Store(project.database)
+    cancel = Event()
+    group = {"group_id": "order-app", "group_title": "订单应用"}
+    page = {
+        "page_id": "orders", "title": "取消订单", "summary": "订单更新与库存释放。", "related_page_ids": [],
+        "sections": [{
+            "heading": "入口", "body": "修改订单状态。",
+            "evidence": [{"path": ORDER, "start_line": 1, "end_line": 1}],
+        }],
+    }
+    flow = [{"label": "读取订单", "path": ORDER, "start_line": 1, "end_line": 1}]
+    for snapshot, data in [("legacy", page), ("grouped", {**page, **group, "flow": flow})]:
+        store.stage(snapshot, {ORDER: "export const order = {};\n"}, [], cancel)
+        store.publish(snapshot, WikiBuild([data], [], [], {}), cancel)
+
+    with TestClient(create_app(project), base_url=project.url) as client:
+        summary = {key: page[key] for key in ("page_id", "title", "summary")}
+        assert client.get("/api/state").json()["pages"] == [{**summary, **group}]
+        current = client.get("/api/page", params={"snapshot_id": "grouped", "page_id": "orders"}).json()
+        assert current["navigation"] == [{**summary, **group}]
+        assert current["flow"] == flow
+        historical = client.get("/api/page", params={"snapshot_id": "legacy", "page_id": "orders"}).json()
+        assert historical["navigation"] == [summary]
+        assert "group_id" not in historical
 
 
 def test_settings_migrate_and_configure_each_llm_task(tmp_path):

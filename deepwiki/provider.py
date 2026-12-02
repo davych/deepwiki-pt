@@ -26,6 +26,7 @@ OLLAMA_HTTP_TIMEOUT = 5
 CLI_TIMEOUT = 5
 PROBE_TIMEOUT = 90
 GENERATION_TIMEOUT = 300
+EXTENDED_CODEX_GENERATION_TIMEOUT = 600
 POLL_INTERVAL = 0.1
 MAX_EVENT_BYTES = 2 * 1024 * 1024
 MAX_RESULT_BYTES = 2 * 1024 * 1024
@@ -126,7 +127,19 @@ class CodexProvider:
         self._check_provider()
         path = self._find_cli()
         model = self._require_model(cancel)
-        return self._generate(path, model, prompt, schema, GENERATION_TIMEOUT, cancel)
+        timeout = GENERATION_TIMEOUT
+        if self.provider == "codex" and self.effort in {"xhigh", "max"}:
+            timeout = EXTENDED_CODEX_GENERATION_TIMEOUT
+        try:
+            return self._generate(path, model, prompt, schema, timeout, cancel)
+        except ProviderError as error:
+            if error.category != "timeout":
+                raise
+            if self.provider == "codex":
+                hint = "可以重试，或在本机设置里降低此阶段的推理强度。"
+            else:
+                hint = "可以重试，或检查本机 Ollama 模型的运行状况。"
+            raise ProviderError("timeout", f"本次 Codex 任务超时（时限 {timeout:g} 秒）。{hint}") from None
 
     def _check_provider(self) -> None:
         if self.provider not in {"codex", "ollama"}:
@@ -370,6 +383,7 @@ class _CodexOutput:
     def __init__(self):
         self.version: str | None = None
         self.catalog: dict = {}
+        self.turn_started = False
         self.completed = False
         self.failed = False
         self.reported_error = False
@@ -397,7 +411,9 @@ class _CodexOutput:
         if not isinstance(event, dict):
             return
         event_type = event.get("type")
-        if event_type == "turn.completed":
+        if event_type == "turn.started":
+            self.turn_started = True
+        elif event_type == "turn.completed":
             self.completed = True
         elif event_type == "turn.failed":
             self.failed = True
@@ -514,7 +530,11 @@ def _run_cli(
         raise
     finally:
         exit_status = process.returncode if process is not None else None
-        LOGGER.info("codex task=%s elapsed=%.3fs exit=%s status=%s", task_id, monotonic() - started, exit_status, status)
+        LOGGER.info(
+            "codex task=%s elapsed=%.3fs exit=%s status=%s provider=%s timeout=%gs turn_started=%s turn_completed=%s",
+            task_id, monotonic() - started, exit_status, status, provider if expect_events else None, timeout,
+            output.turn_started, output.completed,
+        )
     return output
 
 

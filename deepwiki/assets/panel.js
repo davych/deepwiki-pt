@@ -53,6 +53,25 @@ function sourceUrl(snapshotId, path, line) {
   return urlFor({ snapshot_id: snapshotId, path }, "#L" + line);
 }
 
+function groupPages(pages) {
+  const groups = new Map();
+  for (const page of pages) {
+    const id = page.group_id && page.group_title ? page.group_id : null;
+    if (!groups.has(id)) groups.set(id, { id, title: id ? page.group_title : "其他页面", pages: [] });
+    groups.get(id).pages.push(page);
+  }
+  return [...groups.values()];
+}
+
+function groupAnchor(id) {
+  return "wiki-group-" + encodeURIComponent(id);
+}
+
+function groupUrl(group, snapshotId) {
+  if (snapshotId === panel.publication?.snapshot_id) return urlFor({}, "#" + groupAnchor(group.id));
+  return pageUrl(snapshotId, group.pages[0].page_id);
+}
+
 function route() {
   const query = new URLSearchParams(location.search);
   return {
@@ -61,6 +80,7 @@ function route() {
     pageId: query.get("page_id"),
     path: query.get("path"),
     query: query.get("query") || "",
+    groupAnchor: location.hash.startsWith("#wiki-group-") ? location.hash.slice(1) : null,
     line: Number(location.hash.match(/^#L(\d+)$/)?.[1] || 1),
   };
 }
@@ -132,13 +152,25 @@ function paintNavigation(active, snapshots, snapshotId) {
   const key = JSON.stringify([active.pageId, snapshotId, snapshots]);
   if (key === navPages) return;
   navPages = key;
-  element("wiki-navigation").hidden = !snapshots.length;
-  const links = snapshots.map((page) => {
-    const anchor = link(page.title, pageUrl(snapshotId, page.page_id), "wiki-link");
-    if (page.page_id === active.pageId) anchor.setAttribute("aria-current", "page");
-    return anchor;
+  const navigation = element("wiki-navigation");
+  const scrollPosition = navigation.scrollTop;
+  navigation.hidden = !snapshots.length;
+  const groups = groupPages(snapshots);
+  const items = groups.flatMap((group) => {
+    const links = group.pages.map((page) => {
+      const anchor = link(page.title, pageUrl(snapshotId, page.page_id), "wiki-link");
+      if (page.page_id === active.pageId) anchor.setAttribute("aria-current", "page");
+      return anchor;
+    });
+    if (!group.id) return links;
+    const heading = node("h2");
+    heading.append(link(group.title, groupUrl(group, snapshotId), "wiki-group-link"));
+    const section = node("section", "", "wiki-nav-group");
+    section.append(heading, ...links);
+    return [section];
   });
-  element("wiki-links").replaceChildren(...links);
+  element("wiki-links").replaceChildren(...items);
+  navigation.scrollTop = scrollPosition;
 }
 
 function paintControls() {
@@ -174,15 +206,39 @@ function renderIndex() {
   const { pages, publication } = panel;
   title("Wiki 目录", publication ? "已发布于 " + dateLabel(publication.published_at) : "");
   if (publication && pages.length) {
-    const list = node("div", "", "page-list");
-    for (const page of pages) {
-      const item = node("article", "", "page-item");
-      const heading = node("h2");
-      heading.append(link(page.title, pageUrl(publication.snapshot_id, page.page_id)));
-      item.append(heading, node("p", page.summary));
-      list.append(item);
+    const groups = groupPages(pages);
+    const grouped = groups.some((group) => group.id);
+    if (grouped && groups.length > 1) {
+      const navigation = node("nav", "", "wiki-group-directory");
+      navigation.setAttribute("aria-label", "Wiki 分组");
+      for (const group of groups) {
+        if (group.id) navigation.append(link(group.title, groupUrl(group, publication.snapshot_id)));
+      }
+      view.append(navigation);
     }
-    view.append(list);
+    for (const group of groups) {
+      const list = node("div", "", "page-list");
+      for (const page of group.pages) {
+        const item = node("article", "", "page-item");
+        const heading = node(grouped ? "h3" : "h2");
+        heading.append(link(page.title, pageUrl(publication.snapshot_id, page.page_id)));
+        item.append(heading, node("p", page.summary));
+        list.append(item);
+      }
+      if (!grouped) {
+        view.append(list);
+        continue;
+      }
+      const section = node("section", "", "wiki-index-group");
+      const heading = node("h2", group.title, "wiki-group-heading");
+      if (group.id) {
+        heading.id = groupAnchor(group.id);
+        heading.tabIndex = -1;
+        section.setAttribute("aria-labelledby", heading.id);
+      }
+      section.append(heading, list);
+      view.append(section);
+    }
     return;
   }
   if (publication) {
@@ -194,12 +250,56 @@ function renderIndex() {
     [link("打开本机设置", urlFor({ view: "settings" }), "button")]));
 }
 
+function renderArticleFlow(page) {
+  const flow = node("section", "", "article-flow");
+  const steps = node("ol");
+  for (const step of page.flow) {
+    const item = node("li");
+    item.append(link(step.label, sourceUrl(page.snapshot_id, step.path, step.start_line)));
+    steps.append(item);
+  }
+  flow.append(node("h2", "执行流程"), steps);
+  return flow;
+}
+
+function renderArticleSources(page) {
+  const list = node("ul");
+  const seen = new Set();
+  for (const section of page.sections) {
+    for (const evidence of section.evidence) {
+      if (seen.has(evidence.path)) continue;
+      seen.add(evidence.path);
+      const item = node("li");
+      item.append(link(evidence.path, sourceUrl(page.snapshot_id, evidence.path, evidence.start_line)));
+      list.append(item);
+    }
+  }
+  if (!seen.size) return null;
+  const sources = node("details", "", "article-sources");
+  sources.append(node("summary", "本页源码 · " + seen.size), list);
+  return sources;
+}
+
 async function renderPage(active, current) {
   const page = await get("/api/page", { snapshot_id: active.snapshotId, page_id: active.pageId });
   if (!current()) return;
   paintNavigation(active, page.navigation, page.snapshot_id);
-  title(page.title, page.summary, "Wiki");
+  const group = groupPages(page.navigation).find((entry) => entry.id && entry.id === page.group_id);
+  if (group) {
+    const trail = node("nav", "", "wiki-location");
+    trail.setAttribute("aria-label", "页面位置");
+    const separator = node("span", "/");
+    separator.setAttribute("aria-hidden", "true");
+    trail.append(link("Wiki 目录", "/"), separator, link(group.title, groupUrl(group, page.snapshot_id)));
+    view.append(trail);
+  }
+  title(page.title, page.summary, group ? "" : "Wiki");
   const article = node("article", "", "article");
+  if (group) {
+    const sources = renderArticleSources(page);
+    if (sources) article.append(sources);
+  }
+  if (page.flow?.length) article.append(renderArticleFlow(page));
   for (const section of page.sections) {
     const block = node("section", "", "article-section");
     const markdown = node("div", "", "markdown");
@@ -529,7 +629,7 @@ async function renderSettings(current) {
   void discoverCli();
 }
 
-async function renderRoute() {
+async function renderRoute(followAnchor = false) {
   if (!panel) return;
   const active = route();
   const callId = ++currentRoute;
@@ -550,6 +650,11 @@ async function renderRoute() {
     if (current()) {
       paintSnapshot();
       view.setAttribute("aria-busy", "false");
+      const target = followAnchor && active.kind === "wiki" && active.groupAnchor ? element(active.groupAnchor) : null;
+      if (target) {
+        target.scrollIntoView({ block: "start" });
+        target.focus({ preventScroll: true });
+      }
     }
   }
 }
@@ -558,7 +663,7 @@ function navigate(path) {
   history.pushState({}, "", path);
   window.scrollTo(0, 0);
   element("main").focus({ preventScroll: true });
-  void renderRoute();
+  void renderRoute(true);
 }
 
 async function refresh() {
@@ -574,7 +679,7 @@ async function refresh() {
   if (!previous || (active.kind === "wiki" && (syncChanged || publicationChanged))
       || (active.kind === "sync" && syncChanged)
       || (active.kind === "search" && !active.snapshotId && publicationChanged)) {
-    await renderRoute();
+    await renderRoute(!previous);
   } else if (publicationChanged) {
     paintSnapshot();
   }
@@ -648,7 +753,7 @@ document.addEventListener("click", (event) => {
   event.preventDefault();
   navigate(anchor.pathname + anchor.search + anchor.hash);
 });
-window.addEventListener("popstate", () => { void renderRoute(); });
+window.addEventListener("popstate", () => { void renderRoute(true); });
 
 async function poll() {
   try {
