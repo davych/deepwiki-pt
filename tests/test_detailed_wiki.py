@@ -192,6 +192,53 @@ def test_semantic_evidence_falls_back_to_primary(topics, semantic_sources, resul
     assert len(build.pages) == len(topics)
 
 
+@pytest.mark.parametrize("category", ["codex_temporary", "codex_interrupted", "codex_incomplete"])
+def test_cloud_writer_retries_only_interrupted_page_without_supplemental_context(
+    topics, semantic_sources, monkeypatch, category,
+):
+    sources, span, primary = semantic_sources
+    extra = span(SCOPE[1], 3, 3)
+    attempted = {topic.page_id: [] for topic in topics}
+    monkeypatch.setattr(wiki, "CODEX_RETRY_DELAY", 0)
+
+    def write(request):
+        page_id = request["page"]["page_id"]
+        attempted[page_id].append([item["text"] for item in request["evidence"]])
+        if page_id == "save-record" and len(attempted[page_id]) == 1:
+            raise ProviderError(category, "Writing stopped after the turn began")
+        return _draft(request)
+
+    writer = DetailedProvider(write=write)
+    writer.provider = "codex"
+    build = build_wiki(
+        sources, CONFIG, DetailedProvider(), lambda *_: None, Event(), writing_provider=writer,
+        semantic_evidence=lambda *_: [[], [], [extra]],
+    )
+
+    original = [entry[3] for entry in primary]
+    assert attempted == {"overview": [original], "architecture": [original], "save-record": [original + [extra[3]], original]}
+    assert [page["page_id"] for page in build.pages] == [topic.page_id for topic in topics]
+
+
+def test_cloud_writer_does_not_retry_access_failure(topics):
+    attempts = []
+
+    def write(request):
+        attempts.append(request["page"]["page_id"])
+        raise ProviderError("codex_auth", "This account has no access")
+
+    writer = DetailedProvider(write=write)
+    writer.provider = "codex"
+    with pytest.raises(WikiError) as error:
+        wiki._write_detailed_topic(
+            topics[0], topics, {"project": topics[:2], "portal": topics[2:]},
+            {topic.page_id: {"title": topic.title, "question": topic.question} for topic in topics},
+            SOURCES, analyze_sources(SOURCES, lambda: None), {"modules": [], "configured_flows": []}, writer, Event(),
+        )
+    assert error.value.category == "codex_auth"
+    assert attempts == [topics[0].page_id]
+
+
 def test_cancelled_semantic_lookup_does_not_start_article_writing(topics):
     def retrieve(questions, scopes, cancel):
         cancel.set()

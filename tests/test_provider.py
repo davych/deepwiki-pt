@@ -17,6 +17,7 @@ RESPONSE_SCHEMA = {
     "additionalProperties": False,
 }
 PRIVATE_SOURCE = "private repository contents"
+PRIVATE_UPSTREAM = "private upstream response contents"
 
 
 def _write_cli(executable, script):
@@ -149,6 +150,74 @@ def test_rejects_bad_turns_and_results(codex, input_text, category):
     assert caught.value.category == category
     assert PRIVATE_SOURCE not in str(caught.value)
     assert list(codex.run_root.iterdir()) == []
+
+
+def _cloud_event_provider(tmp_path, events, exit_code):
+    executable = tmp_path / "codex"
+    _write_cli(executable, f"""
+        import json
+        from pathlib import Path
+        import sys
+
+        print(sys.stdin.read(), file=sys.stderr)
+        for event in {events!r}:
+            print(json.dumps(event))
+        output = sys.argv[sys.argv.index("--output-last-message") + 1]
+        Path(output).write_text(json.dumps({{"answer": "DeepWiki"}}))
+        sys.exit({exit_code})
+    """)
+    return CodexProvider(str(executable), "test-model", tmp_path / "runs", provider="codex")
+
+
+@pytest.mark.parametrize(("error", "category", "http_status"), [
+    ({"status_code": 503}, "codex_temporary", 503),
+    ({"message": "unexpected status code 429 Too Many Requests"}, "codex_temporary", 429),
+    ({"message": "stream disconnected before completion: connection reset by peer"}, "codex_temporary", None),
+    ({"message": "HTTP 401 Unauthorized"}, "codex_auth", 401),
+    ({"http_status": 403, "message": "connection reset by peer"}, "codex_auth", 403),
+    ({"status": "429", "code": "usage_limit_reached"}, "codex_quota", 429),
+    ({"message": "You’ve hit your usage limit."}, "codex_quota", None),
+    ({"message": 'unexpected status 404 Not Found: {"error":{"code":"model_not_found"}}'},
+     "codex_model_unavailable", 404),
+    ({"code": "context_length_exceeded"}, "context_exceeded", None),
+    ({}, "codex_interrupted", None),
+])
+def test_cloud_terminal_error_is_classified_without_exposing_payload(tmp_path, caplog, capsys, error, category, http_status):
+    error = {**error, "message": f"{error.get('message', '')}\n{PRIVATE_UPSTREAM}"}
+    provider = _cloud_event_provider(tmp_path, [{"type": "turn.started"}, {"type": "turn.failed", "error": error}], 1)
+    with caplog.at_level(logging.INFO, logger=providers.__name__), pytest.raises(ProviderError) as caught:
+        provider.generate(PRIVATE_SOURCE, RESPONSE_SCHEMA)
+    assert caught.value.category == category
+    assert caught.value.details.get("http_status") == http_status
+    task_id = caught.value.details["task_id"]
+    assert task_id[:12] in str(caught.value)
+    assert f"task={task_id}" in caplog.text
+    assert f"status={category}" in caplog.text
+    emitted = caplog.text + "".join(capsys.readouterr()) + str(caught.value) + str(caught.value.details)
+    assert PRIVATE_SOURCE not in emitted
+    assert PRIVATE_UPSTREAM not in emitted
+    assert list(provider.run_root.iterdir()) == []
+
+
+def test_cloud_unknown_process_exit_before_turn_keeps_generic_diagnosis(tmp_path):
+    provider = _cloud_event_provider(tmp_path, [], 2)
+    with pytest.raises(ProviderError) as caught:
+        provider.generate(PRIVATE_SOURCE, RESPONSE_SCHEMA)
+    assert caught.value.category == "codex_execution"
+    assert caught.value.details["cli_exit"] == 2
+
+
+def test_cloud_warning_does_not_override_terminal_status_or_success(tmp_path):
+    warning = {"type": "error", "message": "unexpected status 503 Service Unavailable"}
+    provider = _cloud_event_provider(tmp_path, [{"type": "turn.started"}, warning, {"type": "turn.completed"}], 0)
+    assert provider.generate(PRIVATE_SOURCE, RESPONSE_SCHEMA) == {"answer": "DeepWiki"}
+
+    terminal = {"type": "turn.failed", "error": {"http_status": 401}}
+    provider = _cloud_event_provider(tmp_path, [{"type": "turn.started"}, warning, terminal], 1)
+    with pytest.raises(ProviderError) as caught:
+        provider.generate(PRIVATE_SOURCE, RESPONSE_SCHEMA)
+    assert caught.value.category == "codex_auth"
+    assert caught.value.details["http_status"] == 401
 
 
 def test_missing_model_stops_before_generation_and_keeps_cli_details(codex):

@@ -29,6 +29,10 @@ MAX_PAGE_EVIDENCE = 10
 MAX_EVIDENCE_CHARS = 14_000
 TOPICS_PER_PLAN = 8
 CODEX_CONCURRENT_REQUESTS = 4
+CODEX_RETRY_DELAY = 1
+CODEX_INTERRUPTION_ERRORS = frozenset({"codex_temporary", "codex_interrupted", "codex_incomplete"})
+COMPACT_EVIDENCE_ERRORS = frozenset({"context_exceeded", "timeout"})
+REVISABLE_DRAFT_ERRORS = frozenset({"wiki_page", "wiki_reference", "schema_mismatch", "invalid_json"})
 MAX_SEMANTIC_SPANS = 2
 MAX_SEMANTIC_CHARS = 2600
 SNIPPET_LINES = 24
@@ -749,7 +753,7 @@ def _plan_topic_labels(batch, files, graph, provider, cancel) -> dict[str, dict]
     try:
         planned = _request(provider, "plan_wiki_topics", payload, evidence, TOPIC_PLAN_SCHEMA, cancel)
     except ProviderError as error:
-        if error.category not in {"timeout", "context_exceeded", "invalid_json", "schema_mismatch", "codex_incomplete"}:
+        if error.category not in CODEX_INTERRUPTION_ERRORS | COMPACT_EVIDENCE_ERRORS | REVISABLE_DRAFT_ERRORS:
             raise
         LOGGER.warning("Wiki topic labels use discovered names after %s", error.category)
         return defaults
@@ -939,11 +943,15 @@ def _write_detailed_topic(
         except (ProviderError, WikiError) as error:
             if error.category == "cancelled":
                 raise
-            if attempt or error.category not in {
-                "wiki_page", "wiki_reference", "schema_mismatch", "invalid_json", "context_exceeded", "timeout",
-            }:
+            interrupted = cloud and error.category in CODEX_INTERRUPTION_ERRORS
+            compact_retry = interrupted or error.category in COMPACT_EVIDENCE_ERRORS
+            if attempt or not (compact_retry or error.category in REVISABLE_DRAFT_ERRORS):
                 raise WikiError(f"「{plan['title']}」{error}", error.category) from error
-            if error.category in {"context_exceeded", "timeout"}:
+            if interrupted:
+                LOGGER.info("Retrying Wiki page=%s after %s", topic.page_id, error.category)
+                cancel.wait(CODEX_RETRY_DELAY)
+                _check_cancel(cancel)
+            if compact_retry:
                 snippets = excerpts(compact=True)
                 evidence = {snippet.id: snippet for snippet in snippets}
             else:
