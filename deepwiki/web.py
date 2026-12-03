@@ -224,9 +224,18 @@ def create_app(
             "mcp": {"enabled": enabled, "url": f"{project.url}/mcp" if enabled else None},
         })
 
-    def start_sync(_request: Request) -> JSONResponse:
+    def start_sync(request: Request) -> JSONResponse:
+        stage = request.query_params.get("stage", "")
+        if stage not in {"", "index"}:
+            return _error("请选择完整同步或仅构建索引。")
         try:
-            return JSONResponse(sync.start(), status_code=202)
+            return JSONResponse(sync.start(index_only=stage == "index"), status_code=202)
+        except RuntimeError as error:
+            return _error(str(error), 409)
+
+    def resume_sync(_request: Request) -> JSONResponse:
+        try:
+            return JSONResponse(sync.resume(), status_code=202)
         except RuntimeError as error:
             return _error(str(error), 409)
 
@@ -319,6 +328,7 @@ def create_app(
             Route("/api/state", state),
             Route("/api/sync", start_sync, methods=["POST"]),
             Route("/api/sync", cancel_sync, methods=["DELETE"]),
+            Route("/api/sync/resume", resume_sync, methods=["POST"]),
             Route("/api/page", page),
             Route("/api/source", source),
             Route("/api/search", search),

@@ -63,6 +63,14 @@ CREATE TABLE IF NOT EXISTS symbols (
 ) WITHOUT ROWID;
 """
 
+SYNC_CHECKPOINT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sync_checkpoints (
+    snapshot_id TEXT PRIMARY KEY REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+    updated_at TEXT NOT NULL,
+    checkpoint TEXT NOT NULL
+)
+"""
+
 APPLICATION_ID = 0x4457494B  # DWIK
 SCHEMA_VERSION = 1
 MAX_RESULTS = 24
@@ -91,6 +99,7 @@ class Store:
                     raise StorageError("当前版本无法读取此 DeepWiki 数据库。")
                 connection.execute("CREATE INDEX IF NOT EXISTS imports_by_target ON imports(target_id)")
                 connection.execute("CREATE INDEX IF NOT EXISTS symbols_by_source ON symbols(source_id)")
+                connection.execute(SYNC_CHECKPOINT_SCHEMA)
                 connection.execute("PRAGMA journal_mode = WAL")
         except (OSError, sqlite3.DatabaseError):
             raise StorageError("无法初始化本地快照数据库。") from None
@@ -107,7 +116,10 @@ class Store:
         finally:
             connection.close()
 
-    def stage(self, snapshot_id: str, files: dict[str, str], skipped: list[dict[str, str]], cancel: Event) -> None:
+    def stage(
+        self, snapshot_id: str, files: dict[str, str], skipped: list[dict[str, str]], cancel: Event,
+        *, checkpoint: dict | None = None,
+    ) -> None:
         try:
             with self._connection() as connection:
                 connection.set_progress_handler(cancel.is_set, 10_000)
@@ -115,7 +127,9 @@ class Store:
                 connection.execute("BEGIN IMMEDIATE")
                 # Reclaim an unpublished snapshot left by a stopped panel process.
                 retired = connection.execute(
-                    "DELETE FROM snapshots WHERE published_at IS NULL AND julianday(captured_at) < julianday('now', '-1 day')",
+                    """DELETE FROM snapshots WHERE published_at IS NULL
+                       AND julianday(captured_at) < julianday('now', '-1 day')
+                       AND snapshot_id NOT IN (SELECT snapshot_id FROM sync_checkpoints)""",
                 )
                 if retired.rowcount:
                     _discard_unreferenced_contents(connection)
@@ -133,10 +147,53 @@ class Store:
                         "INSERT INTO sources (snapshot_id, path, content_hash) VALUES (?, ?, ?)",
                         (snapshot_id, path, digest),
                     )
+                if checkpoint is not None:
+                    connection.execute(
+                        "INSERT INTO sync_checkpoints VALUES (?, ?, ?)", (snapshot_id, _timestamp(), _json(checkpoint)),
+                    )
+                    # An explicit fresh build replaces the previous draft only once its capture is safe.
+                    connection.execute(
+                        """DELETE FROM snapshots WHERE published_at IS NULL AND snapshot_id != ?
+                           AND snapshot_id IN (SELECT snapshot_id FROM sync_checkpoints)""", (snapshot_id,),
+                    )
+                    _discard_unreferenced_contents(connection)
                 _check_cancelled(cancel)
         except sqlite3.Error:
             _check_cancelled(cancel)
             raise StorageError("无法保存已冻结的项目源码。") from None
+
+    def save_sync_checkpoint(self, snapshot_id: str, checkpoint: dict) -> None:
+        try:
+            with self._connection() as connection:
+                updated = connection.execute(
+                    "UPDATE sync_checkpoints SET updated_at = ?, checkpoint = ? WHERE snapshot_id = ?",
+                    (_timestamp(), _json(checkpoint), snapshot_id),
+                )
+                if not updated.rowcount:
+                    raise StorageError("未找到可保存进度的源码快照。")
+        except sqlite3.Error:
+            raise StorageError("无法保存同步进度。") from None
+
+    def pending_sync(self) -> tuple[str, dict] | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT c.snapshot_id, c.checkpoint FROM sync_checkpoints c
+                   JOIN snapshots s ON s.snapshot_id = c.snapshot_id WHERE s.published_at IS NULL
+                   ORDER BY c.updated_at DESC LIMIT 1""",
+            ).fetchone()
+        return (row["snapshot_id"], json.loads(row["checkpoint"])) if row else None
+
+    def staged_sources(self, snapshot_id: str) -> dict[str, str]:
+        with self._connection() as connection:
+            if not connection.execute(
+                "SELECT 1 FROM sync_checkpoints WHERE snapshot_id = ?", (snapshot_id,),
+            ).fetchone():
+                raise StorageError("未找到可继续的源码快照。")
+            rows = connection.execute(
+                """SELECT s.path, c.data FROM sources s JOIN contents c ON c.hash = s.content_hash
+                   WHERE s.snapshot_id = ? ORDER BY s.path""", (snapshot_id,),
+            ).fetchall()
+        return {row["path"]: _source_text(row["data"]) for row in rows}
 
     def discard(self, snapshot_id: str) -> None:
         with self._connection() as connection:
@@ -180,6 +237,7 @@ class Store:
                     (_timestamp(), _json(wiki.glossary), snapshot_id),
                 )
                 connection.execute("UPDATE state SET current_snapshot = ? WHERE id = 1", (snapshot_id,))
+                connection.execute("DELETE FROM sync_checkpoints WHERE snapshot_id = ?", (snapshot_id,))
         except (sqlite3.Error, KeyError):
             _check_cancelled(cancel)
             raise StorageError("无法将新快照发布到本地数据库。") from None

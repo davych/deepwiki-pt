@@ -12,6 +12,7 @@ from starlette.testclient import TestClient
 from deepwiki import provider as providers
 from deepwiki.build import BUILD_ID
 from deepwiki.project import Project
+from deepwiki.provider import ProviderError
 from deepwiki.storage import Store
 from deepwiki.web import create_app
 from deepwiki.wiki import WikiBuild
@@ -79,6 +80,78 @@ def _wait_for_sync(client, expected="succeeded"):
             return state
         time.sleep(0.01)
     raise AssertionError("Sync did not finish")
+
+
+def test_sync_can_pause_after_indexing_and_continue_through_the_panel_api(tmp_path):
+    root = tmp_path / "staged-shop"
+    root.mkdir()
+    for path in [ORDER, STOCK, TEST]:
+        _write(root, path, "export const order = true;\n")
+    project = Project.open(root, initialize=True, data_root=tmp_path / "data")
+    model = TestModel()
+    calls = []
+
+    def make_provider(*_args, **_kwargs):
+        calls.append("provider")
+        return model
+
+    app = create_app(project, provider_factory=make_provider, embedding_resolver=lambda _: None)
+    with TestClient(app, base_url=project.url) as client:
+        assert client.post("/api/sync/resume", headers=PANEL).status_code == 409
+        assert client.post("/api/sync?stage=invalid", headers=PANEL).status_code == 400
+        assert client.post("/api/sync/resume").status_code == 403
+        accepted = client.post("/api/sync?stage=index", headers=PANEL)
+        assert accepted.status_code == 202
+        snapshot_id = accepted.json()["snapshot_id"]
+        paused = _wait_for_sync(client, "paused")
+        assert paused["publication"] is None
+        assert paused["sync"]["snapshot_id"] == snapshot_id
+        assert paused["sync"]["resumable"] is True
+        assert paused["sync"]["indexed"] is False
+        assert calls == []
+        resumed = client.post("/api/sync/resume", headers=PANEL)
+        assert resumed.status_code == 202
+        assert resumed.json()["snapshot_id"] == snapshot_id
+        completed = _wait_for_sync(client)
+        assert completed["publication"]["snapshot_id"] == snapshot_id
+        assert completed["sync"]["resumable"] is False
+
+
+def test_context_exhaustion_pauses_and_resume_reuses_completed_planning(tmp_path):
+    root = tmp_path / "context-shop"
+    root.mkdir()
+    for path in [ORDER, STOCK, TEST]:
+        _write(root, path, "export const order = true;\n")
+    project = Project.open(root, initialize=True, data_root=tmp_path / "data")
+
+    class ContextModel(TestModel):
+        def __init__(self):
+            super().__init__()
+            self.fail_writing = True
+            self.tasks = []
+
+        def generate(self, prompt, schema, *, cancel=None):
+            task = json.loads(prompt)["task"]
+            self.tasks.append(task)
+            if self.fail_writing and task == "write_wiki_page":
+                raise ProviderError("context_exceeded", "Ollama 生成未能在上下文长度内完成。")
+            return super().generate(prompt, schema, cancel=cancel)
+
+    model = ContextModel()
+    app = create_app(project, provider_factory=lambda *_, **__: model, embedding_resolver=lambda _: None)
+    with TestClient(app, base_url=project.url) as client:
+        accepted = client.post("/api/sync", headers=PANEL)
+        assert accepted.status_code == 202
+        paused = _wait_for_sync(client, "paused")
+        assert paused["sync"]["error_category"] == "context_exceeded"
+        assert paused["sync"]["resumable"] is True
+        assert paused["publication"] is None
+        model.fail_writing = False
+        resumed = client.post("/api/sync/resume", headers=PANEL)
+        assert resumed.status_code == 202
+        completed = _wait_for_sync(client)
+        assert completed["publication"]["snapshot_id"] == accepted.json()["snapshot_id"]
+        assert model.tasks == ["plan_wiki", "write_wiki_page", "write_wiki_page"]
 
 
 async def _call_mcp(app, project):
@@ -236,7 +309,7 @@ def test_settings_migrate_and_configure_each_llm_task(tmp_path):
 
         return ConfiguredProvider()
 
-    app = create_app(project, provider_factory=make_provider)
+    app = create_app(project, provider_factory=make_provider, embedding_resolver=lambda _: None)
     with TestClient(app, base_url=project.url) as client:
         assert client.get("/api/settings").json() == {
             "codex_path": "", "planning": unconfigured, "writing": unconfigured,
@@ -325,6 +398,7 @@ def test_panel_shutdown_protects_active_sync_and_preserves_publication(tmp_path)
     app = create_app(
         project, provider_factory=lambda *_, **__: model,
         shutdown_token="fixture-shutdown-token", on_shutdown=stopped.set,
+        embedding_resolver=lambda _: None,
     )
 
     with TestClient(app, base_url=project.url) as client:

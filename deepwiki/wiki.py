@@ -688,20 +688,26 @@ def _wiki_sources(files: dict[str, str], config: WikiConfig) -> dict[str, str]:
 def _run_wiki_tasks(
     items: list[TaskItem], generate: Callable[[TaskItem, Event], dict], provider: WikiProvider,
     stage: str, progress: Callable[[str, int, int], None], cancel: Event,
+    *, completed: dict[int, dict] | None = None, on_completed: Callable[[int, dict], None] | None = None,
 ) -> list[dict]:
     _check_cancel(cancel)
-    progress(stage, 0, len(items))
+    ordered = dict(completed or {})
+    progress(stage, len(ordered), len(items))
+    work = iter((index, item) for index, item in enumerate(items) if index not in ordered)
+
+    def record(index: int, result: dict) -> None:
+        ordered[index] = result
+        if on_completed is not None:
+            on_completed(index, result)
+        progress(stage, len(ordered), len(items))
+
     if getattr(provider, "provider", None) != "codex" or len(items) < 2:
-        results = []
-        for item in items:
+        for index, item in work:
             _check_cancel(cancel)
-            results.append(generate(item, cancel))
-            progress(stage, len(results), len(items))
-        return results
+            record(index, generate(item, cancel))
+        return [ordered[index] for index in range(len(items))]
 
     batch_cancel = Event()
-    ordered = {}
-    work = iter(enumerate(items))
     with ThreadPoolExecutor(max_workers=CODEX_CONCURRENT_REQUESTS, thread_name_prefix="deepwiki-writer") as executor:
         pending = {}
 
@@ -718,9 +724,17 @@ def _run_wiki_tasks(
             while pending:
                 _check_cancel(cancel)
                 ready, _ = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                failure = None
                 for future in ready:
-                    ordered[pending.pop(future)] = future.result()
-                    progress(stage, len(ordered), len(items))
+                    index = pending.pop(future)
+                    try:
+                        result = future.result()
+                    except BaseException as error:
+                        failure = failure or error
+                    else:
+                        record(index, result)
+                if failure is not None:
+                    raise failure
                 for _ in ready:
                     _check_cancel(cancel)
                     submit_one()
@@ -729,8 +743,27 @@ def _run_wiki_tasks(
             batch_cancel.set()
             for future in pending:
                 future.cancel()
+            if on_completed is not None:
+                # A sibling may have finished before the failed result was observed.
+                wait(pending)
+                for future, index in pending.items():
+                    if not future.cancelled() and future.exception() is None:
+                        record(index, future.result())
             raise
     return [ordered[index] for index in range(len(items))]
+
+
+def _wiki_checkpoint(checkpoint: dict | None, mode: str) -> dict:
+    if checkpoint is None:
+        checkpoint = {}
+    if checkpoint.get("version") != 1 or checkpoint.get("mode") != mode:
+        checkpoint.clear()
+        checkpoint.update(version=1, mode=mode)
+    if not isinstance(checkpoint.get("pages"), dict):
+        checkpoint["pages"] = {}
+    if mode == "detailed" and not isinstance(checkpoint.get("labels"), dict):
+        checkpoint.update(labels={}, pages={})
+    return checkpoint
 
 
 def _plan_topic_labels(batch, files, graph, provider, cancel) -> dict[str, dict]:
@@ -991,21 +1024,47 @@ def _retrieve_topic_evidence(topics, labels, files, graph, context, retrieve: Se
 
 def _build_detailed_wiki(
     topics, sources, config, graph, planner, writer, progress, cancel, *, semantic_evidence: SemanticEvidence | None = None,
+    checkpoint: dict | None = None, save_checkpoint: Callable[[dict], None] | None = None,
 ) -> WikiBuild:
+    checkpoint = _wiki_checkpoint(checkpoint, "detailed")
+    topic_ids = [topic.page_id for topic in topics]
+    if checkpoint.get("topic_ids") != topic_ids:
+        checkpoint.update(topic_ids=topic_ids, labels={}, pages={})
+    labels = checkpoint["labels"]
+    cached_pages = checkpoint["pages"]
+
+    def save() -> None:
+        if save_checkpoint is not None:
+            save_checkpoint(checkpoint)
+
     groups = defaultdict(list)
     for topic in topics:
         groups[topic.group_id].append(topic)
     batches = [group[index:index + TOPICS_PER_PLAN] for group in groups.values() for index in range(0, len(group), TOPICS_PER_PLAN)]
-    label_batches = _run_wiki_tasks(
+    completed_batches = {
+        index: {topic.page_id: labels[topic.page_id] for topic in batch}
+        for index, batch in enumerate(batches) if all(topic.page_id in labels for topic in batch)
+    }
+
+    def save_labels(_index: int, result: dict) -> None:
+        labels.update(result)
+        save()
+
+    _run_wiki_tasks(
         batches, lambda batch, stop: _plan_topic_labels(batch, sources, graph, planner, stop),
-        planner, "planning", progress, cancel,
+        planner, "planning", progress, cancel, completed=completed_batches, on_completed=save_labels,
     )
-    labels = {page_id: label for batch in label_batches for page_id, label in batch.items()}
     context, _ = _planning_context(sources, config, graph)
+    remaining_topics = [topic for topic in topics if topic.page_id not in cached_pages]
     evidence_by_topic = (
-        _retrieve_topic_evidence(topics, labels, sources, graph, context, semantic_evidence, cancel)
-        if semantic_evidence is not None else {}
+        _retrieve_topic_evidence(remaining_topics, labels, sources, graph, context, semantic_evidence, cancel)
+        if semantic_evidence is not None and remaining_topics else {}
     )
+
+    def save_page(index: int, result: dict) -> None:
+        cached_pages[topics[index].page_id] = result
+        save()
+
     pages = _run_wiki_tasks(
         topics,
         lambda topic, stop: _write_detailed_topic(
@@ -1013,6 +1072,8 @@ def _build_detailed_wiki(
             semantic_spans=evidence_by_topic.get(topic.page_id, ()),
         ),
         writer, "writing", progress, cancel,
+        completed={index: cached_pages[topic.page_id] for index, topic in enumerate(topics) if topic.page_id in cached_pages},
+        on_completed=save_page,
     )
     return WikiBuild(pages, [], graph.imports, graph.symbols)
 
@@ -1026,6 +1087,8 @@ def build_wiki(
     *,
     writing_provider: WikiProvider | None = None,
     semantic_evidence: SemanticEvidence | None = None,
+    checkpoint: dict | None = None,
+    save_checkpoint: Callable[[dict], None] | None = None,
 ) -> WikiBuild:
     progress("graph", 0, len(files))
     graph = analyze_sources(files, lambda: _check_cancel(cancel))
@@ -1041,8 +1104,10 @@ def build_wiki(
     if topics:
         return _build_detailed_wiki(
             topics, sources, config, graph, provider, writing_provider, progress, cancel, semantic_evidence=semantic_evidence,
+            checkpoint=checkpoint, save_checkpoint=save_checkpoint,
         )
 
+    checkpoint = _wiki_checkpoint(checkpoint, "legacy")
     progress("planning", 0, 1)
     context, paths = _planning_context(sources, config, graph)
     snippets = _make_evidence(context.pop("evidence_paths"), sources, graph, MAX_PLAN_EVIDENCE)
@@ -1059,29 +1124,39 @@ def build_wiki(
         "task per page. Related page IDs must be distinct and cannot reference the current page. Use up to twenty "
         "glossary terms found in the evidence and cite the evidence for each definition."
     )
-    plan = _request(provider, "plan_wiki", context, snippets, PLAN_SCHEMA, cancel)
+    plan = checkpoint.get("plan")
+    if plan is None:
+        plan = _request(provider, "plan_wiki", context, snippets, PLAN_SCHEMA, cancel)
     glossary = _validate_plan(plan, set(paths), {snippet.id: snippet for snippet in snippets})
+    if "plan" not in checkpoint:
+        checkpoint["plan"] = plan
+        if save_checkpoint is not None:
+            save_checkpoint(checkpoint)
     progress("planning", 1, 1)
 
     directory = plan["pages"]
     page_ids = {page["page_id"] for page in directory}
     terminology = [{"term": item["term"], "definition": item["definition"]} for item in glossary]
-    pages = []
-    page_sources = []
+    cached_pages = checkpoint["pages"]
+    pending_pages = []
     for page in directory:
+        if page["page_id"] in cached_pages:
+            continue
         focus = _query_words(f"{page['page_id']} {page['title']} {page['question']}")
-        page_sources.append((focus, _write_paths(page, sources, graph, context, focus)))
-    supplemental = []
-    if semantic_evidence is not None:
-        questions = [f"{page['title']}\n{page['question']}" for page in directory]
-        scopes = [set(ranked) & sources.keys() for _, ranked in page_sources]
-        supplemental = _retrieve_evidence(questions, scopes, semantic_evidence, cancel)
-    progress("writing", 0, len(directory))
-    for index, (page, (focus, paths)) in enumerate(zip(directory, page_sources, strict=True)):
+        pending_pages.append((page, focus, _write_paths(page, sources, graph, context, focus)))
+    supplemental = {}
+    if semantic_evidence is not None and pending_pages:
+        questions = [f"{page['title']}\n{page['question']}" for page, _, _ in pending_pages]
+        scopes = [set(ranked) & sources.keys() for _, _, ranked in pending_pages]
+        spans = _retrieve_evidence(questions, scopes, semantic_evidence, cancel)
+        supplemental = {page["page_id"]: candidates for (page, _, _), candidates in zip(pending_pages, spans)}
+    completed_count = len(directory) - len(pending_pages)
+    progress("writing", completed_count, len(directory))
+    for page, focus, paths in pending_pages:
         snippets = _make_evidence(paths, sources, graph, MAX_PAGE_EVIDENCE, focus, distinct_paths=8)
-        if supplemental and supplemental[index]:
+        if supplemental.get(page["page_id"]):
             existing = [(part.path, part.start_line, part.end_line, part.text) for part in snippets]
-            spans = _supplement_evidence(existing, supplemental[index], paths, sources)
+            spans = _supplement_evidence(existing, supplemental[page["page_id"]], paths, sources)
             snippets.extend(Evidence(f"E{count}", *span)
                             for count, span in enumerate(spans[len(existing):], len(existing) + 1))
         payload = {
@@ -1101,6 +1176,10 @@ def build_wiki(
             "page": page,
         }
         draft = _request(writing_provider, "write_wiki_page", payload, snippets, PAGE_SCHEMA, cancel)
-        pages.append(_validate_page(page, draft, page_ids, {snippet.id: snippet for snippet in snippets}))
-        progress("writing", len(pages), len(directory))
+        cached_pages[page["page_id"]] = _validate_page(page, draft, page_ids, {snippet.id: snippet for snippet in snippets})
+        if save_checkpoint is not None:
+            save_checkpoint(checkpoint)
+        completed_count += 1
+        progress("writing", completed_count, len(directory))
+    pages = [cached_pages[page["page_id"]] for page in directory]
     return WikiBuild(pages, glossary, graph.imports, graph.symbols)

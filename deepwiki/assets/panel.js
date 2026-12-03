@@ -186,6 +186,13 @@ function paintControls() {
 
   const running = sync.state === "running";
   element("sync").disabled = running || startingSync;
+  element("sync-label").textContent = sync.resumable ? "重新构建" : "Sync";
+  element("sync").title = sync.resumable ? "重新捕获当前源码并从头生成；继续已有进度请点击“继续生成 Wiki”" : "捕获当前源码并生成 Wiki";
+  element("index-only").disabled = running || startingSync;
+  element("resume-sync").hidden = !sync.resumable;
+  element("resume-sync").disabled = running || startingSync;
+  element("sync-guidance").textContent = sync.resumable ? resumeGuidance(sync)
+    : "可先构建索引，再生成 Wiki，方便调整 Ollama 上下文长度。";
   element("sync-progress").hidden = !running;
   if (running) {
     const phase = phases[sync.stage] || "开始同步";
@@ -201,6 +208,18 @@ function paintControls() {
   element("mcp-state").textContent = mcp.enabled ? "已开启" : "已关闭";
   element("mcp-address").hidden = !mcp.enabled;
   element("mcp-url").textContent = mcp.url || "";
+}
+
+function resumeGuidance(sync) {
+  const saved = sync.indexed ? "源码和索引已保留" : "冻结源码和已完成进度已保留，语义索引尚未就绪";
+  const pages = sync.saved_pages ? `，已保存 ${sync.saved_pages} 篇 Wiki` : "";
+  let next = "点击“继续生成 Wiki”可从上次进度继续。";
+  if (sync.error_category === "context_exceeded") {
+    next = "请在本机 Ollama 调高 context length 后，点击“继续生成 Wiki”。";
+  } else if (!sync.indexed) {
+    next = "可检查本机 Ollama 嵌入模型，或点击“继续生成 Wiki”。";
+  }
+  return saved + pages + "。" + next;
 }
 
 function renderIndex() {
@@ -418,12 +437,13 @@ function renderSync() {
   fact("当前快照", publication?.snapshot_id || "尚未发布", Boolean(publication));
   fact("发布时间", publication ? dateLabel(publication.published_at) : "—");
   if (publication) fact("已收录", publication.file_count + " 个文件 · " + publication.page_count + " 篇 Wiki");
-  const labels = { idle: "尚未同步", running: "同步中", succeeded: "同步成功", failed: "同步失败", cancelled: "已取消" };
+  const labels = { idle: "尚未同步", running: "同步中", succeeded: "同步成功", paused: "已暂停，等待继续", failed: "同步失败", cancelled: sync.resumable ? "已暂停，进度已保存" : "已取消" };
   fact("最近一次任务", labels[sync.state] || sync.state);
   if (sync.file_count !== null && sync.file_count !== undefined && sync.state !== "idle") {
     fact("本次扫描", sync.file_count + " 个文件");
   }
   if (sync.error) fact(phases[sync.stage] || "同步错误", sync.error);
+  if (sync.resumable) fact("续跑进度", resumeGuidance(sync));
   view.append(facts);
   const skips = sync.state === "idle" ? publication?.skipped : sync.skipped;
   if (!skips?.length) return;
@@ -699,16 +719,18 @@ async function refresh() {
   }
   if (previous?.sync.state === "running" && panel.sync.state !== "running") {
     if (panel.sync.state === "succeeded") notify("已发布新快照。");
+    else if (panel.sync.state === "paused") notify(resumeGuidance(panel.sync));
     else if (panel.sync.state === "failed") notify((phases[panel.sync.stage] || "同步") + "失败 · " + panel.sync.error, true);
-    else if (panel.sync.state === "cancelled") notify("本次同步已取消。");
+    else if (panel.sync.state === "cancelled") notify(panel.sync.resumable ? resumeGuidance(panel.sync) : "本次同步已取消。");
   }
 }
 
-async function startSync() {
+async function runSync(path) {
+  if (startingSync || panel?.sync.state === "running") return;
   startingSync = true;
-  element("sync").disabled = true;
+  paintControls();
   try {
-    const sync = await request("/api/sync", "POST");
+    const sync = await request(path, "POST");
     ++stateRequest;
     panel.sync = sync;
     paintControls();
@@ -722,7 +744,9 @@ async function startSync() {
   }
 }
 
-element("sync").addEventListener("click", startSync);
+element("sync").addEventListener("click", () => runSync("/api/sync"));
+element("index-only").addEventListener("click", () => runSync("/api/sync?stage=index"));
+element("resume-sync").addEventListener("click", () => runSync("/api/sync/resume"));
 element("cancel-sync").addEventListener("click", async (event) => {
   event.currentTarget.disabled = true;
   try {

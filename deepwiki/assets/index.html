@@ -15,7 +15,7 @@
     <span id="project-name" class="project-name">本地项目</span>
     <div class="top-actions">
       <span id="publication-indicator" class="publication-indicator">加载中</span>
-      <button id="sync" class="button primary" type="button" disabled><span class="sync-icon" aria-hidden="true">↻</span> Sync</button>
+      <button id="sync" class="button primary" type="button" disabled><span class="sync-icon" aria-hidden="true">↻</span><span id="sync-label">Sync</span></button>
     </div>
   </header>
   <div class="workspace">
@@ -43,9 +43,16 @@
     </aside>
     <main id="main" tabindex="-1">
       <div id="notice" role="status" hidden></div>
+      <section class="sync-options" aria-label="分段同步">
+        <div class="empty-actions">
+          <button id="index-only" class="button" type="button" disabled>仅构建索引</button>
+          <button id="resume-sync" class="button primary" type="button" hidden disabled>继续生成 Wiki</button>
+        </div>
+        <p id="sync-guidance" class="field-note" role="status">可先构建索引，再生成 Wiki，方便调整 Ollama 上下文长度。</p>
+      </section>
       <div id="sync-progress" class="sync-progress" role="status" hidden>
         <div><strong id="sync-phase"></strong><span id="sync-count"></span></div>
-        <button id="cancel-sync" class="button small" type="button">取消同步</button>
+        <button id="cancel-sync" class="button small" type="button">暂停同步</button>
       </div>
       <div id="view" aria-busy="true"><p class="muted loading">正在读取项目…</p></div>
     </main>
