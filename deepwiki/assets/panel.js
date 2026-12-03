@@ -554,12 +554,14 @@ async function renderSettings(current) {
   view.append(element("settings-template").content.cloneNode(true));
   const form = element("settings-form");
   const fields = element("settings-fields");
+  const cliFields = element("codex-settings");
   const codexPath = element("codex-path");
   const cliNote = element("codex-discovery");
   const status = element("settings-status");
   const save = element("save-settings");
   const modelCatalogs = new Map();
   let savedPath = settings.codex_path || "";
+  let cliRequest = 0;
   codexPath.value = savedPath;
 
   function loadModels(provider, refresh) {
@@ -573,15 +575,26 @@ async function renderSettings(current) {
   const tasks = Object.keys(modelPurposes).map((task) => mountModelSettings(task, settings[task], loadModels, current));
 
   async function discoverCli() {
+    const requestId = ++cliRequest;
+    const needsCli = tasks.some(({ read }) => read().provider === "codex");
+    cliFields.hidden = !needsCli;
+    if (!needsCli) {
+      cliNote.textContent = "";
+      return;
+    }
     cliNote.textContent = "正在查找 Codex CLI…";
     try {
       const discovery = await request("/api/provider");
-      if (current()) cliNote.textContent = discovery.cli
+      if (current() && requestId === cliRequest) cliNote.textContent = discovery.cli
         ? discovery.cli.version + " · " + discovery.cli.codex_path : discovery.cli_error;
     } catch (error) {
-      if (current()) cliNote.textContent = error.message;
+      if (current() && requestId === cliRequest) cliNote.textContent = error.message;
     }
   }
+
+  form.addEventListener("change", (event) => {
+    if (event.target.matches('[data-field="provider"]')) void discoverCli();
+  });
 
   form.addEventListener("input", () => {
     setSettingsFeedback(status, "");

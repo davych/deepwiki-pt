@@ -9,6 +9,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from starlette.testclient import TestClient
 
+from deepwiki import provider as providers
 from deepwiki.build import BUILD_ID
 from deepwiki.project import Project
 from deepwiki.storage import Store
@@ -215,6 +216,7 @@ def test_settings_migrate_and_configure_each_llm_task(tmp_path):
     cloud_models = [{"name": "cloud-model", "efforts": ["low", "high"], "default_effort": "low"}]
     local_models = [{"name": "local:latest", "efforts": ["none", "on"], "default_effort": "on"}]
     probes = []
+    cli_checks = []
 
     def make_provider(path, model, run_root, *, provider, effort):
         assert path == codex_path
@@ -222,6 +224,7 @@ def test_settings_migrate_and_configure_each_llm_task(tmp_path):
 
         class ConfiguredProvider:
             def discover(self):
+                cli_checks.append(provider)
                 return {"codex_path": path, "version": "1.0.0"}
 
             def available_models(self):
@@ -254,6 +257,11 @@ def test_settings_migrate_and_configure_each_llm_task(tmp_path):
             discovered = client.get("/api/provider", params={"provider": provider})
             assert discovered.status_code == 200
             assert discovered.json()["models"] == models
+            assert ("cli" in discovered.json()) == (provider == "codex")
+        assert client.get("/api/provider").json() == {
+            "cli": {"codex_path": codex_path, "version": "1.0.0"},
+        }
+        assert cli_checks == ["codex", ""]
         assert client.get("/api/provider", params={"provider": "unknown"}).status_code == 400
 
         for task in ("planning", "writing"):
@@ -272,6 +280,34 @@ def test_settings_migrate_and_configure_each_llm_task(tmp_path):
             response = client.put("/api/settings", headers=PANEL, content=json.dumps(invalid_settings))
             assert response.status_code == 400
         assert client.get("/api/settings").json() == configured
+
+
+def test_ollama_discovery_does_not_inspect_codex(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    root.mkdir()
+    project = Project.open(root, initialize=True, data_root=tmp_path / "data")
+
+    def unexpected_cli(_self, *args, **kwargs):
+        raise AssertionError("Ollama discovery must not inspect Codex CLI")
+
+    def local_models(method, path, data=None):
+        if (method, path) == ("GET", "/api/tags"):
+            return {"models": [{"name": "local:latest"}]}
+        assert (method, path, data) == ("POST", "/api/show", {"model": "local:latest"})
+        return {}
+
+    monkeypatch.setattr(providers.CodexProvider, "discover", unexpected_cli)
+    monkeypatch.setattr(providers, "_ollama_json", local_models)
+    monkeypatch.setenv("PATH", "")
+    local = {"provider": "ollama", "model": "local:latest", "effort": "default"}
+    with TestClient(create_app(project), base_url=project.url) as client:
+        saved = client.put("/api/settings", headers=PANEL, json={
+            "codex_path": "/missing/codex", "planning": local, "writing": local,
+        })
+        assert saved.status_code == 200
+        discovered = client.get("/api/provider", params={"provider": "ollama"})
+        assert discovered.status_code == 200
+        assert discovered.json() == {"models": [{"name": "local:latest", "efforts": ["default"]}]}
 
 
 def test_panel_shutdown_protects_active_sync_and_preserves_publication(tmp_path):

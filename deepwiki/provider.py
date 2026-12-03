@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 from threading import Event, Thread
@@ -151,7 +152,7 @@ class CodexProvider:
     def probe(self, cancel: Event | None = None) -> dict:
         """Check that the selected model completes a real structured turn."""
         self._check_provider()
-        details = self.discover(cancel)
+        details = self.discover(cancel) if self.provider == "codex" else {}
         probe_schema = {
             "type": "object",
             "properties": {"answer": {"type": "string", "enum": ["DeepWiki"]}},
@@ -161,7 +162,7 @@ class CodexProvider:
         try:
             model = self._require_model(cancel)
             self._generate(
-                details["codex_path"], model,
+                details.get("codex_path"), model,
                 'Synthetic test: return exactly {"answer":"DeepWiki"}.',
                 probe_schema, PROBE_TIMEOUT, cancel,
             )
@@ -172,7 +173,7 @@ class CodexProvider:
 
     def generate(self, prompt: str, schema: dict, *, cancel: Event | None = None) -> dict:
         self._check_provider()
-        path = self._find_cli()
+        path = self._find_cli() if self.provider == "codex" else None
         model = self._require_model(cancel)
         timeout = GENERATION_TIMEOUT
         if self.provider == "codex" and self.effort in {"xhigh", "max"}:
@@ -186,7 +187,8 @@ class CodexProvider:
                 hint = "可以重试，或在本机设置里降低此阶段的推理强度。"
             else:
                 hint = "可以重试，或检查本机 Ollama 模型的运行状况。"
-            timeout_error = ProviderError("timeout", f"本次 Codex 任务超时（时限 {timeout:g} 秒）。{hint}")
+            name = "Codex" if self.provider == "codex" else "Ollama"
+            timeout_error = ProviderError("timeout", f"本次 {name} 任务超时（时限 {timeout:g} 秒）。{hint}")
             timeout_error.details.update(error.details)
             raise timeout_error from None
 
@@ -228,7 +230,7 @@ class CodexProvider:
             raise ProviderError("cloud_model", "请选择权重已安装在本机的 Ollama 模型。")
 
         models = _model_tags()
-        # Use Ollama's exact name to prevent Codex trying to pull an untagged alias.
+        # Use the installed name; never let generation pull an untagged alias.
         model = self.model if self.model in models else f"{self.model}:latest"
         if model not in models:
             raise ProviderError("model_missing", "Ollama 中未找到所选模型，请先在本机安装其权重。")
@@ -251,12 +253,15 @@ class CodexProvider:
             raise ProviderError("provider_io", "无法创建 Codex 临时运行目录。") from None
 
     def _generate(
-        self, path: str, model: str, prompt: str, schema: dict, timeout: float, cancel: Event | None,
+        self, path: str | None, model: str, prompt: str, schema: dict, timeout: float, cancel: Event | None,
     ) -> dict:
         try:
             Draft202012Validator.check_schema(schema)
         except SchemaError:
             raise ProviderError("invalid_schema", "DeepWiki 的输出 Schema 无效。") from None
+
+        if self.provider == "ollama":
+            return self._generate_ollama(model, prompt, schema, timeout, cancel)
 
         with self._temporary_run() as directory:
             run_dir = Path(directory)
@@ -276,20 +281,14 @@ class CodexProvider:
                 f"{schema_text}\n\n{prompt}"
             )
             command = [path, "exec"]
-            if self.provider == "ollama":
-                command.extend(("--oss", "--local-provider", "ollama"))
-            else:
-                command.extend((
-                    "--enable", "skip_host_skill_discovery", "-c", "project_doc_max_bytes=0",
-                    "-c", 'cli_auth_credentials_store="auto"',
-                    "-c", f"log_dir={json.dumps(directory, ensure_ascii=False)}",
-                    "-c", f"sqlite_home={json.dumps(directory, ensure_ascii=False)}",
-                ))
+            command.extend((
+                "--enable", "skip_host_skill_discovery", "-c", "project_doc_max_bytes=0",
+                "-c", 'cli_auth_credentials_store="auto"',
+                "-c", f"log_dir={json.dumps(directory, ensure_ascii=False)}",
+                "-c", f"sqlite_home={json.dumps(directory, ensure_ascii=False)}",
+            ))
             if self.effort != "default":
-                effort = "low" if self.provider == "ollama" and self.effort == "on" else self.effort
-                if self.provider == "ollama":
-                    command.extend(("-c", "model_supports_reasoning_summaries=true", "-c", 'model_reasoning_summary="none"'))
-                command.extend(("-c", f"model_reasoning_effort={json.dumps(effort)}"))
+                command.extend(("-c", f"model_reasoning_effort={json.dumps(self.effort)}"))
             command.extend([
                 "--model", model,
                 "--cd", directory, "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
@@ -308,6 +307,28 @@ class CodexProvider:
             ])
             _run_cli(command, run_dir, timeout, cancel, instruction.encode("utf-8"), provider=self.provider)
             return _read_result(result_path, schema)
+
+    def _generate_ollama(self, model: str, prompt: str, schema: dict, timeout: float, cancel: Event | None) -> dict:
+        schema_text = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+        body = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": f"{MODEL_INSTRUCTIONS}Return exactly one JSON object matching this schema:\n{schema_text}"},
+                {"role": "user", "content": prompt},
+            ],
+            "format": schema,
+            "stream": False,
+            "options": {"temperature": 0},
+        }
+        if self.effort != "default":
+            body["think"] = {"none": False, "on": True}.get(self.effort, self.effort)
+        response = _ollama_chat(body, timeout, cancel)
+        if response.get("done_reason") == "length":
+            raise ProviderError("context_exceeded", "Ollama 生成未能在上下文长度内完成，请调高本机模型上下文长度后重试。")
+        message = response.get("message")
+        if response.get("done") is not True or not isinstance(message, dict) or message.get("tool_calls"):
+            raise ProviderError("ollama_response", "Ollama 未返回完整的生成结果。")
+        return _parse_result(message.get("content"), schema, "Ollama")
 
 
 def _codex_model_options(catalog: dict) -> list[dict]:
@@ -369,26 +390,85 @@ def _ollama_json(method: str, path: str, data: dict | None = None, *, timeout: f
     body = json.dumps(data) if data is not None else None
     try:
         connection.request(method, path, body=body, headers={"Content-Type": "application/json"})
-        with connection.getresponse() as response:
-            if response.status == 404 and path == "/api/show":
-                raise ProviderError("model_missing", "Ollama 中未找到所选模型，请检查模型是否仍在本机。")
-            if response.status != 200:
-                raise ProviderError("ollama_response", "Ollama 返回了意外状态，请检查本机服务。")
-            content = response.read(MAX_MODEL_METADATA_BYTES + 1)
+        return _read_ollama_response(connection, path)
     except (OSError, http.client.HTTPException):
         raise ProviderError("ollama_unavailable", "无法连接 127.0.0.1:11434 上的 Ollama。") from None
     finally:
         connection.close()
 
+
+def _read_ollama_response(connection: http.client.HTTPConnection, path: str) -> dict:
+    with connection.getresponse() as response:
+        if response.status == 404 and path in {"/api/show", "/api/chat"}:
+            raise ProviderError("model_missing", "Ollama 中未找到所选模型，请检查模型是否仍在本机。")
+        if response.status != 200:
+            raise ProviderError("ollama_response", "Ollama 请求失败，请检查本机服务及模型是否支持结构化输出。")
+        content = response.read(MAX_MODEL_METADATA_BYTES + 1)
     try:
         if len(content) > MAX_MODEL_METADATA_BYTES:
             raise ValueError
         parsed = json.loads(content)
-        if isinstance(parsed, dict):
+        if isinstance(parsed, dict) and "error" not in parsed:
             return parsed
     except (ValueError, RecursionError):
         pass
     raise ProviderError("ollama_response", "无法读取 Ollama 返回的模型信息。")
+
+
+def _ollama_chat(body: dict, timeout: float, cancel: Event | None) -> dict:
+    _check_cancelled(cancel)
+    connection = http.client.HTTPConnection(OLLAMA_HOST, OLLAMA_PORT, timeout=min(timeout, OLLAMA_HTTP_TIMEOUT))
+    completed = Event()
+    results: list[dict] = []
+    errors: list[ProviderError] = []
+    deadline = monotonic() + timeout
+
+    def request() -> None:
+        try:
+            connection.request("POST", "/api/chat", body=json.dumps(body), headers={"Content-Type": "application/json"})
+            results.append(_read_ollama_response(connection, "/api/chat"))
+        except ProviderError as error:
+            errors.append(error)
+        except TimeoutError:
+            errors.append(ProviderError("timeout", "本次 Ollama 任务超时。"))
+        except (OSError, http.client.HTTPException):
+            errors.append(ProviderError("ollama_unavailable", "无法连接本机 Ollama 或连接已中断。"))
+        finally:
+            completed.set()
+
+    worker = None
+    request_socket = None
+    try:
+        # Connect before starting the worker so cancellation can always interrupt its socket.
+        connection.connect()
+        connection.auto_open = False
+        request_socket = connection.sock
+        request_socket.settimeout(timeout)
+        _check_cancelled(cancel)
+        worker = Thread(target=request, name="deepwiki-ollama", daemon=True)
+        worker.start()
+        while not completed.wait(POLL_INTERVAL):
+            _check_cancelled(cancel)
+            if monotonic() >= deadline:
+                raise ProviderError("timeout", "本次 Ollama 任务超时。")
+        _check_cancelled(cancel)
+        if errors:
+            raise errors[0]
+        return results[0]
+    except TimeoutError:
+        raise ProviderError("timeout", "本次 Ollama 任务超时。") from None
+    except (OSError, http.client.HTTPException):
+        raise ProviderError("ollama_unavailable", "无法连接本机 Ollama 或连接已中断。") from None
+    finally:
+        # shutdown interrupts a blocked response read; close alone may leave its worker waiting.
+        if request_socket is not None:
+            try:
+                request_socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        connection.close()
+        if worker is not None:
+            worker.join()
 
 
 def _model_tags() -> dict[str, dict]:
@@ -546,7 +626,7 @@ def _write_input(stream: BinaryIO, payload: bytes) -> None:
 
 def _check_cancelled(cancel: Event | None) -> None:
     if cancel is not None and cancel.is_set():
-        raise ProviderError("cancelled", "本次 Codex 任务已取消。")
+        raise ProviderError("cancelled", "本次模型任务已取消。")
 
 
 def _stop_process_group(process: subprocess.Popen[bytes]) -> None:
@@ -654,18 +734,27 @@ def _read_result(result_path: Path, schema: dict) -> dict:
     try:
         with result_path.open("rb") as result_file:
             encoded = result_file.read(MAX_RESULT_BYTES + 1)
-        if len(encoded) > MAX_RESULT_BYTES:
+    except OSError:
+        raise ProviderError("invalid_json", "Codex 未返回有效的 JSON 对象。") from None
+    return _parse_result(encoded, schema, "Codex")
+
+
+def _parse_result(encoded: bytes | str, schema: dict, provider_name: str) -> dict:
+    try:
+        if isinstance(encoded, str):
+            encoded = encoded.encode("utf-8")
+        if not isinstance(encoded, bytes) or len(encoded) > MAX_RESULT_BYTES:
             raise ValueError
         data = json.loads(encoded.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_non_json_number)
         if not isinstance(data, dict):
             raise ValueError
-    except (OSError, ValueError, RecursionError):
-        raise ProviderError("invalid_json", "Codex 未返回有效的 JSON 对象。") from None
+    except (ValueError, RecursionError):
+        raise ProviderError("invalid_json", f"{provider_name} 未返回有效的 JSON 对象。") from None
 
     try:
         Draft202012Validator(schema, registry=Registry()).validate(data)
     except (ValidationError, RecursionError):
-        raise ProviderError("schema_mismatch", "Codex 返回的 JSON 与输出 Schema 不符。") from None
+        raise ProviderError("schema_mismatch", f"{provider_name} 返回的 JSON 与输出 Schema 不符。") from None
     except Unresolvable:
         raise ProviderError("invalid_schema", "DeepWiki 的输出 Schema 引用无法解析。") from None
     return data

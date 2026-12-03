@@ -54,11 +54,11 @@
     <form id="settings-form" class="settings-panel">
       <fieldset id="settings-fields" class="settings-fields">
         <div id="model-settings"></div>
-        <div class="field settings-cli">
+        <div id="codex-settings" class="field settings-cli" hidden>
           <label for="codex-path">Codex CLI 路径</label>
           <input id="codex-path" name="codex_path" autocomplete="off" spellcheck="false"
             placeholder="留空以从 PATH 自动发现" aria-describedby="codex-discovery">
-          <p id="codex-discovery" class="field-note" role="status">正在查找 Codex CLI…</p>
+          <p id="codex-discovery" class="field-note" role="status"></p>
         </div>
       </fieldset>
       <div class="settings-actions">

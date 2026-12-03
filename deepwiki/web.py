@@ -275,10 +275,11 @@ def create_app(
             return _error("请选择 Codex 或 Ollama 作为 Provider。")
         provider = make_provider(MachineSettings.load(project.data_root), LLMSettings(provider=name))
         result = {}
-        try:
-            result["cli"] = provider.discover()
-        except ProviderError as error:
-            result["cli_error"] = str(error)
+        if name != "ollama":
+            try:
+                result["cli"] = provider.discover()
+            except ProviderError as error:
+                result["cli_error"] = str(error)
         if name:
             try:
                 result["models"] = provider.available_models()

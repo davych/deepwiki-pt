@@ -46,15 +46,16 @@ def codex(tmp_path, monkeypatch):
 
         assert arguments[0] == "exec" and arguments[-1] == "-"
         assert setting("--model") == "test-model:latest"
-        assert setting("--local-provider") == "ollama"
+        assert "--local-provider" not in arguments and "--oss" not in arguments
         assert setting("--sandbox") == "read-only"
         disabled = [arguments[index + 1] for index, flag in enumerate(arguments) if flag == "--disable"]
         assert {"shell_tool", "multi_agent", "goals", "view_image"} <= set(disabled)
         instructions = next(value for value in arguments if value.startswith("model_instructions_file="))
         assert "Do not use tools." in Path(json.loads(instructions.split("=", 1)[1])).read_text()
         assert Path(setting("--cd")) == Path.cwd()
-        assert os.environ["HOME"] == os.environ["CODEX_HOME"] == str(Path.cwd())
-        assert os.environ["CODEX_OSS_BASE_URL"] == "http://127.0.0.1:11434/v1"
+        assert os.environ["HOME"] == str(Path.cwd())
+        assert Path(os.environ["CODEX_HOME"]).name == "auth"
+        assert "CODEX_OSS_BASE_URL" not in os.environ
         assert "CODEX_OSS_PORT" not in os.environ
         assert "HTTPS_PROXY" not in os.environ and "OPENAI_API_KEY" not in os.environ
         assert json.loads(Path(setting("--output-schema")).read_text())["type"] == "object"
@@ -99,6 +100,7 @@ def codex(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_OSS_BASE_URL", "https://example.invalid/v1")
     monkeypatch.setenv("CODEX_OSS_PORT", "9999")
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "auth"))
 
     def model_info(method, path, data=None):
         if (method, path) == ("GET", "/api/tags"):
@@ -107,16 +109,16 @@ def codex(tmp_path, monkeypatch):
         return {"details": {"family": "test"}}
 
     monkeypatch.setattr(providers, "_ollama_json", model_info)
-    return CodexProvider(str(executable), "test-model", tmp_path / "runs")
+    return CodexProvider(str(executable), "test-model:latest", tmp_path / "runs", provider="codex")
 
 
 def test_discovers_cli_and_probes_actual_generation(codex, tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
-    discovered = CodexProvider(None, codex.model, codex.run_root)
+    discovered = CodexProvider(None, codex.model, codex.run_root, provider="codex")
     assert discovered.discover() == {
         "codex_path": codex.codex_path,
         "version": "0.172.0",
-        "model": "test-model",
+        "model": "test-model:latest",
     }
     assert discovered.local_models() == ["test-model:latest"]
     assert discovered.probe() == {
@@ -133,7 +135,7 @@ def test_generated_output_does_not_leak_input_into_logs(codex, caplog, capsys):
         assert codex.generate(PRIVATE_SOURCE, RESPONSE_SCHEMA) == {"answer": "DeepWiki"}
     assert PRIVATE_SOURCE not in caplog.text + "".join(capsys.readouterr())
     assert "status=completed" in caplog.text
-    assert "provider=ollama timeout=300s turn_started=True turn_completed=True" in caplog.text
+    assert "provider=codex timeout=300s turn_started=True turn_completed=True" in caplog.text
     assert list(codex.run_root.iterdir()) == []
 
 
@@ -141,7 +143,7 @@ def test_generated_output_does_not_leak_input_into_logs(codex, caplog, capsys):
     ("synthetic malformed", "invalid_json"),
     ("synthetic invalid shape", "schema_mismatch"),
     ("synthetic unfinished", "codex_incomplete"),
-    ("synthetic failed turn", "codex_execution"),
+    ("synthetic failed turn", "codex_interrupted"),
     ("synthetic context overflow", "context_exceeded"),
 ])
 def test_rejects_bad_turns_and_results(codex, input_text, category):
@@ -220,12 +222,12 @@ def test_cloud_warning_does_not_override_terminal_status_or_success(tmp_path):
     assert caught.value.details["http_status"] == 401
 
 
-def test_missing_model_stops_before_generation_and_keeps_cli_details(codex):
+def test_missing_local_model_stops_before_generation_without_cli_details(codex):
     unavailable = CodexProvider(codex.codex_path, "not-installed", codex.run_root)
     with pytest.raises(ProviderError) as caught:
         unavailable.probe()
     assert caught.value.category == "model_missing"
-    assert caught.value.details["version"] == "0.172.0"
+    assert not caught.value.details
 
 
 def test_cloud_alias_is_rejected(codex, monkeypatch):
@@ -235,8 +237,9 @@ def test_cloud_alias_is_rejected(codex, monkeypatch):
         return {"remote_model": "remote-model"}
 
     monkeypatch.setattr(providers, "_ollama_json", model_info)
+    local = CodexProvider(codex.codex_path, codex.model, codex.run_root, provider="ollama")
     with pytest.raises(ProviderError) as caught:
-        codex.generate(PRIVATE_SOURCE, RESPONSE_SCHEMA)
+        local.generate(PRIVATE_SOURCE, RESPONSE_SCHEMA)
     assert caught.value.category == "cloud_model"
     assert not codex.run_root.exists()
 
@@ -303,7 +306,8 @@ def test_ollama_model_options_reflect_reported_thinking_controls(codex, monkeypa
         return model_details[data["model"]]
 
     monkeypatch.setattr(providers, "_ollama_json", model_info)
-    assert codex.available_models() == [
+    local = CodexProvider(codex.codex_path, codex.model, codex.run_root, provider="ollama")
+    assert local.available_models() == [
         {"name": "binary:latest", "efforts": ["default", "none", "on"], "default_effort": "on"},
         {"name": "levels:latest", "efforts": ["default", "low", "high"], "default_effort": "low"},
         {"name": "unreported:latest", "efforts": ["default"]},
@@ -349,7 +353,7 @@ def test_timeout_stops_a_stalled_cli(codex, monkeypatch, caplog):
         with pytest.raises(ProviderError, match="0.3 秒") as caught:
             codex.generate("synthetic stalled", RESPONSE_SCHEMA)
     assert caught.value.category == "timeout"
-    assert "status=timeout provider=ollama timeout=0.3s turn_started=True turn_completed=False" in caplog.text
+    assert "status=timeout provider=codex timeout=0.3s turn_started=True turn_completed=False" in caplog.text
     assert list(codex.run_root.iterdir()) == []
 
 
